@@ -42,9 +42,18 @@ struct Session {
     api_version: String,
 }
 
+/// How requests reach Salesforce.
+enum Transport {
+    /// Direct HTTPS with a bearer token.
+    Direct(Mutex<Session>),
+    /// Through `sf api request rest -X GET`, for CLI versions that won't hand
+    /// out the access token. The token never leaves the CLI.
+    Cli { org: String, api_version: Mutex<String> },
+}
+
 pub struct Salesforce {
     http: reqwest::Client,
-    session: Mutex<Session>,
+    transport: Transport,
     /// `sf` org alias/username, when the session came from the CLI (so it can refresh).
     org: Option<String>,
     cancel: Notify,
@@ -121,35 +130,81 @@ async fn sf_cli(args: &[&str]) -> Result<Value> {
 }
 
 async fn cli_session(org: &str) -> Result<Session> {
-    let mut args = vec!["org", "display", "--json"];
-    if !org.is_empty() {
-        args.extend(["--target-org", org]);
-    }
-    let r = sf_cli(&args).await.with_context(|| {
-        format!("could not get a session for '{org}'. Log in first with: sf org login web --alias {org}")
-    })?;
-    let field = |k: &str| r[k].as_str().unwrap_or_default().to_string();
-    if field("accessToken").is_empty() || field("instanceUrl").is_empty() {
-        bail!("sf returned no session for '{org}'; try: sf org login web --alias {org}");
-    }
-    if !looks_like_session(&field("accessToken")) {
-        // sf sometimes hands back placeholder text instead of a token (for
-        // example when its stored auth can't be decrypted or has expired).
-        let instance = field("instanceUrl");
-        bail!(
-            "the Salesforce CLI didn't return a usable session for '{org}' (its stored login looks \
-             expired or unreadable). Log in again, then reconnect:\n  sf org login web --alias {org} \
-             --instance-url {instance}"
-        );
-    }
-    Ok(Session {
-        instance_url: field("instanceUrl"),
-        access_token: field("accessToken"),
-        api_version: {
-            let v = field("apiVersion");
-            if v.is_empty() { "62.0".into() } else { v }
-        },
+    cli_session_opt(org).await?.ok_or_else(|| {
+        anyhow!("the Salesforce CLI didn't return a usable session for '{org}'. Log in again: sf org login web --alias {org}")
     })
+}
+
+/// Like `cli_session`, but `Ok(None)` when `sf` knows the org yet won't
+/// reveal a token (requests then go through `sf api request`).
+async fn cli_session_opt(org: &str) -> Result<Option<Session>> {
+    // Newer sf versions hide the access token in `org display` unless
+    // --verbose is passed, so fall back to that. Only the access token and
+    // instance URL are read; everything else (including sfdxAuthUrl) is dropped
+    // and nothing is written to disk.
+    let mut last_instance = String::new();
+    for verbose in [false, true] {
+        let mut args = vec!["org", "display", "--json"];
+        if verbose {
+            args.push("--verbose");
+        }
+        if !org.is_empty() {
+            args.extend(["--target-org", org]);
+        }
+        let r = sf_cli(&args).await.with_context(|| {
+            format!("could not get a session for '{org}'. Log in first with: sf org login web --alias {org}")
+        })?;
+        let field = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+        let (token, instance) = (field("accessToken"), field("instanceUrl"));
+        last_instance = instance.clone();
+        if instance.is_empty() || !looks_like_session(&token) {
+            continue;
+        }
+        let v = field("apiVersion");
+        return Ok(Some(Session {
+            instance_url: instance,
+            access_token: token,
+            api_version: if v.is_empty() { "62.0".into() } else { v },
+        }));
+    }
+    if last_instance.is_empty() {
+        bail!("sf has no login for '{org}'. Log in with: sf org login web --alias {org}");
+    }
+    Ok(None)
+}
+
+/// `GET` through the CLI: `sf api request rest <path> -X GET -o <org>`.
+/// The method is hard-coded to GET, keeping Salesforce read-only.
+async fn sf_get(org: &str, path_and_query: &str) -> Result<Value> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let path = format!("/opt/homebrew/bin:/usr/local/bin:{}", std::env::var("PATH").unwrap_or_default());
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.arg("-lc")
+        .arg("sf api request rest \"$1\" -X GET -o \"$2\"")
+        .arg("sf")
+        .arg(path_and_query)
+        .arg(org)
+        .env("PATH", path)
+        .env("SF_AUTOUPDATE_DISABLE", "true")
+        .env("SF_DISABLE_AUTOUPDATE", "true")
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+        .await
+        .context("the Salesforce CLI (sf) timed out")?
+        .context("could not run the Salesforce CLI (sf)")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json_start = stdout.find(['[', '{']).unwrap_or(0);
+    let body = &stdout[json_start..];
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    if !out.status.success() {
+        if let Some(Value::Array(_)) = &parsed {
+            return Err(api_error(reqwest::StatusCode::BAD_REQUEST, body));
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err: String = err.lines().filter(|l| !l.contains("update available")).collect::<Vec<_>>().join("\n");
+        bail!("sf api request failed: {}", if err.trim().is_empty() { body.trim() } else { err.trim() });
+    }
+    parsed.context("Salesforce returned invalid JSON")
 }
 
 /// A Salesforce session ID / OAuth access token: `<15-18 char org id>!<secret>`.
@@ -414,10 +469,13 @@ fn select_list(soql: &str) -> Vec<String> {
 
 impl Salesforce {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Salesforce> {
-        let (session, org) = match auth_for(cfg) {
-            Auth::Cli(org) => (cli_session(&org).await?, Some(org)),
+        let (transport, org) = match auth_for(cfg) {
+            Auth::Cli(org) => match cli_session_opt(&org).await? {
+                Some(session) => (Transport::Direct(Mutex::new(session)), Some(org)),
+                None => (Transport::Cli { org: org.clone(), api_version: Mutex::new("62.0".into()) }, Some(org)),
+            },
             Auth::Token { instance_url, token } => (
-                Session { instance_url, access_token: token, api_version: "62.0".into() },
+                Transport::Direct(Mutex::new(Session { instance_url, access_token: token, api_version: "62.0".into() })),
                 None,
             ),
         };
@@ -426,13 +484,18 @@ impl Salesforce {
             .timeout(Duration::from_secs(120))
             .user_agent("pg-blue")
             .build()?;
-        let sf = Salesforce { http, session: Mutex::new(session), org, cancel: Notify::new() };
+        let sf = Salesforce { http, transport, org, cancel: Notify::new() };
         // Check the session works (and settle the API version) before showing the workspace.
         let versions = sf.get_json("/services/data/").await?;
         if let Some(latest) = versions.as_array().and_then(|v| v.last()).and_then(|v| v["version"].as_str()) {
-            let mut s = sf.session.lock().await;
-            if s.api_version.parse::<f32>().unwrap_or(0.0) > latest.parse::<f32>().unwrap_or(0.0) {
-                s.api_version = latest.to_string();
+            match &sf.transport {
+                Transport::Direct(s) => {
+                    let mut s = s.lock().await;
+                    if s.api_version.parse::<f32>().unwrap_or(0.0) > latest.parse::<f32>().unwrap_or(0.0) {
+                        s.api_version = latest.to_string();
+                    }
+                }
+                Transport::Cli { api_version, .. } => *api_version.lock().await = latest.to_string(),
             }
         }
         Ok(sf)
@@ -445,8 +508,19 @@ impl Salesforce {
     }
 
     async fn get_with_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let session = match &self.transport {
+            Transport::Cli { org, .. } => {
+                let url = reqwest::Url::parse_with_params(&format!("https://x{path}"), query)?;
+                let pq = match url.query() {
+                    Some(q) => format!("{}?{q}", url.path()),
+                    None => url.path().to_string(),
+                };
+                return sf_get(org, &pq).await;
+            }
+            Transport::Direct(s) => s,
+        };
         for attempt in 0..2 {
-            let s = self.session.lock().await.clone();
+            let s = session.lock().await.clone();
             let resp = self
                 .http
                 .get(format!("{}{path}", s.instance_url))
@@ -461,7 +535,7 @@ impl Salesforce {
             if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 if let Some(org) = &self.org {
                     let fresh = cli_session(org).await?;
-                    *self.session.lock().await = fresh;
+                    *session.lock().await = fresh;
                     continue;
                 }
                 bail!("the Salesforce session expired; paste a fresh access token");
@@ -475,7 +549,11 @@ impl Salesforce {
     }
 
     async fn api(&self, rest: &str) -> String {
-        format!("/services/data/v{}{rest}", self.session.lock().await.api_version)
+        let v = match &self.transport {
+            Transport::Direct(s) => s.lock().await.api_version.clone(),
+            Transport::Cli { api_version, .. } => api_version.lock().await.clone(),
+        };
+        format!("/services/data/v{v}{rest}")
     }
 
     pub async fn cancel(&self) -> Result<()> {
@@ -565,7 +643,7 @@ impl Salesforce {
             names
                 .iter()
                 .filter(|(n, custom)| *custom && n.ends_with("__c"))
-                .take(EAGER_CUSTOM)
+                .take(if matches!(self.transport, Transport::Cli { .. }) { 0 } else { EAGER_CUSTOM })
                 .map(|(n, _)| n.clone()),
         );
 
@@ -594,7 +672,7 @@ impl Salesforce {
                 let r = self.get_json(&path).await;
                 (n, r)
             })
-            .buffer_unordered(8)
+            .buffer_unordered(if matches!(self.transport, Transport::Cli { .. }) { 6 } else { 8 })
             .collect()
             .await;
         for (name, desc) in described {
