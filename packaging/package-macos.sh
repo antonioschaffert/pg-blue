@@ -37,10 +37,10 @@ fi
 strip -x "$BUNDLE/Contents/MacOS/$APP" 2>/dev/null || true
 sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$BUNDLE/Contents/Info.plist"
 
-# Icon: regenerate from the Swift script if the .icns is missing.
-if [ ! -f packaging/AppIcon.icns ]; then
+# Icon: regenerate from assets/logo.jpg if the .icns is missing or older.
+if [ ! -f packaging/AppIcon.icns ] || [ assets/logo.jpg -nt packaging/AppIcon.icns ]; then
     tmp=$(mktemp -d)
-    swift packaging/make-icon.swift "$tmp/icon.png"
+    swift packaging/make-icon.swift assets/logo.jpg "$tmp/icon.png"
     mkdir "$tmp/AppIcon.iconset"
     for s in 16 32 128 256 512; do
         sips -z $s $s "$tmp/icon.png" --out "$tmp/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null

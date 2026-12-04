@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.jpg" alt="pg-blue logo: a neon blue and gold golden retriever" width="240"></p>
+
 # pg-blue
 
 A fast, keyboard-first Postgres client written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
