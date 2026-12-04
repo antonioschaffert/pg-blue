@@ -132,6 +132,16 @@ async fn cli_session(org: &str) -> Result<Session> {
     if field("accessToken").is_empty() || field("instanceUrl").is_empty() {
         bail!("sf returned no session for '{org}'; try: sf org login web --alias {org}");
     }
+    if !looks_like_session(&field("accessToken")) {
+        // sf sometimes hands back placeholder text instead of a token (for
+        // example when its stored auth can't be decrypted or has expired).
+        let instance = field("instanceUrl");
+        bail!(
+            "the Salesforce CLI didn't return a usable session for '{org}' (its stored login looks \
+             expired or unreadable). Log in again, then reconnect:\n  sf org login web --alias {org} \
+             --instance-url {instance}"
+        );
+    }
     Ok(Session {
         instance_url: field("instanceUrl"),
         access_token: field("accessToken"),
@@ -140,6 +150,20 @@ async fn cli_session(org: &str) -> Result<Session> {
             if v.is_empty() { "62.0".into() } else { v }
         },
     })
+}
+
+/// A Salesforce session ID / OAuth access token: `<15-18 char org id>!<secret>`.
+fn looks_like_session(token: &str) -> bool {
+    match token.split_once('!') {
+        Some((org, secret)) => {
+            org.starts_with("00D")
+                && org.len() >= 15
+                && org.chars().all(|c| c.is_ascii_alphanumeric())
+                && secret.len() >= 20
+                && !secret.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
 }
 
 /// Orgs the Salesforce CLI is logged into, as (alias or username, username).
@@ -698,6 +722,14 @@ mod tests {
     fn empty_results_keep_the_select_list() {
         let rs = records_to_result(&[], "SELECT Id, Account.Name, (SELECT Id FROM Cases), COUNT(Id) FROM Contact");
         assert_eq!(rs.columns, vec!["Id", "Account.Name", "(SELECT Id FROM Cases)", "COUNT(Id)"]);
+    }
+
+    #[test]
+    fn session_tokens_are_recognised() {
+        assert!(looks_like_session("00D5g000004abcD!AQ0AQExampleExampleExampleExample.xyz"));
+        assert!(!looks_like_session("[some placeholder text instead of a token]"));
+        assert!(!looks_like_session(""));
+        assert!(!looks_like_session("00D5g000004abcD!short"));
     }
 
     #[test]
