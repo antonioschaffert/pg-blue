@@ -1,33 +1,16 @@
-//! Postgres access. All network work runs on a dedicated tokio runtime; the UI
-//! awaits the returned `JoinHandle`s from GPUI's own executor.
+//! PostgreSQL driver (tokio-postgres).
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, LazyLock},
-    time::{Duration, Instant},
-};
+use std::{collections::{BTreeMap, HashMap}, time::{Duration, Instant}};
 
 use anyhow::{Context as _, Result};
-use tokio::runtime::Runtime;
 use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
 
+use super::{ColumnInfo, ForeignKey, JsonColumn, QueryOutcome, RelKind, Relation, ResultSet, Schema, spawn};
 use crate::config::ConnectionConfig;
+use crate::json_shape::{JsonShape, SAMPLE_ROWS};
 
-static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .thread_name("pg-blue-io")
-        .build()
-        .expect("failed to start tokio runtime")
-});
-
-pub fn spawn<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    RUNTIME.spawn(fut)
+fn quote_ident(ident: &str) -> String {
+    super::Dialect::Postgres.quote(ident)
 }
 
 fn tls() -> Result<postgres_native_tls::MakeTlsConnector> {
@@ -40,86 +23,13 @@ fn tls() -> Result<postgres_native_tls::MakeTlsConnector> {
     Ok(postgres_native_tls::MakeTlsConnector::new(connector))
 }
 
-pub struct Db {
+pub struct Postgres {
     client: Client,
     cancel: CancelToken,
-    pub label: String,
 }
 
-/// A query result with every value rendered as Postgres' text representation.
-#[derive(Default, Clone)]
-pub struct ResultSet {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Option<String>>>,
-}
-
-pub struct QueryOutcome {
-    /// The last statement that returned rows, if any.
-    pub result: Option<ResultSet>,
-    /// Command tag style summary, e.g. "UPDATE 3".
-    pub summary: String,
-    pub elapsed: Duration,
-}
-
-#[derive(Default, Clone)]
-pub struct Schema {
-    /// schema name -> relations, sorted.
-    pub schemas: BTreeMap<String, Vec<Relation>>,
-}
-
-#[derive(Clone)]
-pub struct Relation {
-    pub schema: String,
-    pub name: String,
-    pub kind: RelKind,
-    pub columns: Vec<ColumnInfo>,
-    pub estimated_rows: i64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RelKind {
-    Table,
-    View,
-    MaterializedView,
-    Foreign,
-}
-
-#[derive(Clone)]
-pub struct ColumnInfo {
-    pub name: String,
-    pub data_type: String,
-}
-
-impl Schema {
-    pub fn relations(&self) -> impl Iterator<Item = &Relation> {
-        self.schemas.values().flatten()
-    }
-
-    pub fn find(&self, schema: Option<&str>, name: &str) -> Option<&Relation> {
-        let name_lc = name.to_lowercase();
-        let matches = |r: &&Relation| r.name.to_lowercase() == name_lc;
-        match schema {
-            Some(s) => {
-                let s_lc = s.to_lowercase();
-                self.relations()
-                    .filter(|r| r.schema.to_lowercase() == s_lc)
-                    .find(matches)
-            }
-            None => self
-                .relations()
-                .filter(|r| r.schema == "public")
-                .find(matches)
-                .or_else(|| self.relations().find(matches)),
-        }
-    }
-}
-
-pub fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-impl Db {
-    pub async fn connect(cfg: ConnectionConfig) -> Result<Db> {
+impl Postgres {
+    pub async fn connect(cfg: &ConnectionConfig) -> Result<Postgres> {
         let mut pg: Config = if !cfg.url.trim().is_empty() {
             cfg.url.trim().parse().context("invalid connection URL")?
         } else {
@@ -144,11 +54,7 @@ impl Db {
             }
         });
         let cancel = client.cancel_token();
-        Ok(Db {
-            client,
-            cancel,
-            label: cfg.display_name(),
-        })
+        Ok(Postgres { client, cancel })
     }
 
     pub async fn cancel(&self) -> Result<()> {
@@ -217,7 +123,8 @@ impl Db {
               AND NOT c.relispartition
             ORDER BY 1, 2";
         const COLUMNS: &str = "
-            SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
+            SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
+                   a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '', a.attnotnull
             FROM pg_attribute a
             JOIN pg_class c ON c.oid = a.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -227,9 +134,33 @@ impl Db {
               AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
             ORDER BY n.nspname, c.relname, a.attnum";
 
-        let (rels, cols) = tokio::try_join!(
+        const FOREIGN_KEYS: &str = "
+            SELECT sn.nspname, s.relname,
+                   array(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, i)
+                         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.i),
+                   tn.nspname, t.relname,
+                   array(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, i)
+                         JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.i)
+            FROM pg_constraint c
+            JOIN pg_class s ON s.oid = c.conrelid JOIN pg_namespace sn ON sn.oid = s.relnamespace
+            JOIN pg_class t ON t.oid = c.confrelid JOIN pg_namespace tn ON tn.oid = t.relnamespace
+            WHERE c.contype = 'f'
+              AND sn.nspname NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY 1, 2, c.conname";
+
+        const PRIMARY_KEYS: &str = "
+            SELECT n.nspname, c.relname,
+                   array(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n, o)
+                         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.n ORDER BY k.o)
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE i.indisprimary AND n.nspname NOT IN ('pg_catalog', 'information_schema')";
+
+        let (rels, cols, fks, pks) = tokio::try_join!(
             self.client.query(RELATIONS, &[]),
-            self.client.query(COLUMNS, &[])
+            self.client.query(COLUMNS, &[]),
+            self.client.query(FOREIGN_KEYS, &[]),
+            self.client.query(PRIMARY_KEYS, &[])
         )?;
 
         let mut columns: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
@@ -240,10 +171,24 @@ impl Db {
                 .push(ColumnInfo {
                     name: row.get(2),
                     data_type: row.get(3),
+                    has_default: row.get(4),
+                    not_null: row.get(5),
                 });
         }
 
         let mut schema = Schema::default();
+        schema.foreign_keys = fks
+            .iter()
+            .map(|r| ForeignKey {
+                from_schema: r.get(0),
+                from_table: r.get(1),
+                from_columns: r.get(2),
+                to_schema: r.get(3),
+                to_table: r.get(4),
+                to_columns: r.get(5),
+            })
+            .collect();
+        schema.primary_keys = pks.iter().map(|r| ((r.get(0), r.get(1)), r.get(2))).collect();
         for row in rels {
             let schema_name: String = row.get(0);
             let name: String = row.get(1);
@@ -271,6 +216,35 @@ impl Db {
         }
         Ok(schema)
     }
+
+    /// Samples up to `SAMPLE_ROWS` non-null values of each column. The inner
+    /// LIMIT bounds the scan on sparse columns; unreadable tables are skipped.
+    pub async fn load_json_shapes(&self, columns: Vec<JsonColumn>) -> HashMap<JsonColumn, JsonShape> {
+        const MAX_COLUMNS: usize = 200;
+        let mut out = HashMap::new();
+        for (schema, rel, col) in columns.into_iter().take(MAX_COLUMNS) {
+            let c = quote_ident(&col);
+            let sql = format!(
+                "SELECT v::text FROM (SELECT {c} AS v FROM {}.{} LIMIT {}) s WHERE v IS NOT NULL LIMIT {SAMPLE_ROWS}",
+                quote_ident(&schema),
+                quote_ident(&rel),
+                SAMPLE_ROWS * 5,
+            );
+            let Ok(rows) = self.client.query(sql.as_str(), &[]).await else {
+                continue;
+            };
+            let mut shape = JsonShape::default();
+            for row in rows {
+                let text: String = row.get(0);
+                if let Ok(v) = serde_json::from_str(&text) {
+                    shape.add(&v);
+                }
+            }
+            if shape.seen > 0 {
+                out.insert((schema, rel, col), shape);
+            }
+        }
+        out
+    }
 }
 
-pub type SharedDb = Arc<Db>;

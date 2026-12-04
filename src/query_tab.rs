@@ -4,24 +4,34 @@
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState, InputEvent},
-    resizable::{resizable_panel, v_resizable},
+    input::{Editor, EditorState, Enter, IndentInline, InputEvent},
+    resizable::{h_resizable, resizable_panel, v_resizable},
     table::{DataTable, TableEvent, TableState},
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::{
-    completion::{SharedSchema, SqlCompletion},
+    completion::{QueryRelation, SharedSchema, SqlCompletion, query_relations, quoted_ident, word_at},
     db::{self, SharedDb},
     results::ResultsDelegate,
     table_tab::format_error,
 };
 
+/// Emitted when the SQL text changes, so the workspace can autosave it.
+pub struct QueryEdited;
+
+impl EventEmitter<QueryEdited> for QueryTab {}
+
 pub struct QueryTab {
     db: SharedDb,
+    schema: SharedSchema,
+    /// Tables in the statement under the cursor, for the right-hand pane.
+    query_tables: Vec<QueryRelation>,
+    /// Identifier being typed, used to highlight matching columns.
+    typing: String,
     pub title: String,
     editor: Entity<EditorState>,
     table: Entity<TableState<ResultsDelegate>>,
@@ -47,17 +57,24 @@ impl QueryTab {
                 .language("sql")
                 .line_number(true)
                 .default_value(initial_sql.to_string());
-            e.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion { schema }));
+            e.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion { schema: schema.clone() }));
             e
         });
         let table = cx.new(|cx| TableState::new(ResultsDelegate::new(), window, cx).cell_selectable(true));
 
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: true, .. } = ev {
-                    this.run(window, cx);
+                match ev {
+                    InputEvent::PressEnter { secondary: true, .. } => this.run(window, cx),
+                    InputEvent::Change => {
+                        this.refresh_query_tables(cx);
+                        cx.emit(QueryEdited);
+                    }
+                    _ => {}
                 }
             }),
+            // Cursor moves change which statement is "current".
+            cx.observe(&editor, |this, _, cx| this.refresh_query_tables(cx)),
             cx.subscribe(&table, |this, table, ev: &TableEvent, cx| {
                 if let TableEvent::DoubleClickedCell(row, col) = ev {
                     let text = table
@@ -73,8 +90,11 @@ impl QueryTab {
             }),
         ];
 
-        Self {
+        let mut this = Self {
             db,
+            schema,
+            query_tables: Vec::new(),
+            typing: String::new(),
             title,
             editor,
             table,
@@ -84,7 +104,152 @@ impl QueryTab {
             last_sql: None,
             _subscriptions: subscriptions,
             _task: None,
+        };
+        this.refresh_query_tables(cx);
+        this
+    }
+
+    /// Recomputes the tables pane from the statement under the cursor.
+    fn refresh_query_tables(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let e = self.editor.read(cx);
+            (e.value().to_string(), e.cursor().min(e.value().len()))
+        };
+        let typing = if text.is_char_boundary(cursor) { word_at(&text, cursor).to_lowercase() } else { String::new() };
+        let stmt = statement_at(&text, cursor);
+        let tables = query_relations(stmt, &self.schema.borrow());
+        let changed = typing != self.typing
+            || tables.len() != self.query_tables.len()
+            || tables.iter().zip(&self.query_tables).any(|(a, b)| {
+                a.relation.name != b.relation.name
+                    || a.relation.schema != b.relation.schema
+                    || a.aliases != b.aliases
+                    || a.relation.columns.len() != b.relation.columns.len()
+            });
+        if changed {
+            self.typing = typing;
+            self.query_tables = tables;
+            cx.notify();
         }
+    }
+
+    /// Inserts a column at the cursor, replacing the identifier being typed.
+    fn insert_column(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.schema.borrow().dialect;
+        self.editor.update(cx, |e, cx| {
+            let text = e.value().to_string();
+            let cursor = e.cursor().min(text.len());
+            let typed = word_at(&text, cursor).len();
+            if typed > 0 {
+                e.set_selected_range(cursor - typed..cursor, cx);
+            }
+            e.replace(crate::completion::with_dialect(dialect, || quoted_ident(&name)), window, cx);
+            e.focus(window, cx);
+        });
+    }
+
+    fn render_tables_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let typing = self.typing.clone();
+        let mut list = div()
+            .id("query-tables")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_1();
+        if self.query_tables.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Tables in the current statement show up here."),
+            );
+        }
+        for (t_ix, q) in self.query_tables.iter().enumerate() {
+            let r = &q.relation;
+            let title = self.schema.borrow().display_name(&r.schema, &r.name);
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .child(Icon::new(IconName::LayoutDashboard).xsmall().text_color(theme.blue))
+                    .child(div().text_sm().font_semibold().truncate().child(title))
+                    .when(!q.aliases.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("as {}", q.aliases.join(", "))),
+                        )
+                    }),
+            );
+            // Columns matching the word being typed float to the top.
+            let mut cols: Vec<_> = r.columns.iter().collect();
+            let matches = |n: &str| !typing.is_empty() && n.to_lowercase().contains(&typing);
+            cols.sort_by_key(|c| !matches(&c.name));
+            for (c_ix, c) in cols.into_iter().enumerate() {
+                let hit = matches(&c.name);
+                let name = c.name.clone();
+                list = list.child(
+                    div()
+                        .id(("col", t_ix * 10_000 + c_ix))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_7()
+                        .pr_3()
+                        .py_0p5()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent))
+                        .when(hit, |s| s.bg(theme.accent).text_color(theme.accent_foreground))
+                        .when(!typing.is_empty() && !hit, |s| s.opacity(0.55))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.insert_column(name.clone(), window, cx)
+                        }))
+                        .child(div().flex_1().truncate().child(c.name.clone()))
+                        .child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(c.data_type.clone()),
+                        ),
+                );
+            }
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(crate::style::pane_header(theme.is_dark()))
+                    .child("TABLES IN QUERY"),
+            )
+            .child(div().flex_1().min_h_0().child(list))
+            .into_any_element()
+    }
+
+    /// Current SQL in the editor.
+    pub fn sql(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
     }
 
     pub fn editor_focus(&self, cx: &App) -> FocusHandle {
@@ -235,7 +400,9 @@ pub fn statement_at(sql: &str, cursor: usize) -> &str {
 
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tables_pane = self.render_tables_pane(cx);
         let theme = cx.theme();
+        let dark = theme.is_dark();
         let toolbar = div()
             .flex()
             .items_center()
@@ -244,15 +411,34 @@ impl Render for QueryTab {
             .py_1p5()
             .border_b_1()
             .border_color(theme.border)
+            .bg(crate::style::toolbar(dark))
             .child(
-                Button::new("run")
-                    .small()
-                    .primary()
-                    .icon(IconName::Play)
-                    .label("Run")
-                    .tooltip("Run statement (Cmd+Enter)")
-                    .loading(self.running)
-                    .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                div()
+                    .id("run")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(gpui_kit::white())
+                    .border_1()
+                    .border_color(crate::style::primary_border())
+                    .shadow_sm()
+                    .bg(crate::style::primary_button(false))
+                    .hover(|s| s.bg(crate::style::primary_button(true)))
+                    .cursor_pointer()
+                    .when(self.running, |s| s.opacity(0.6))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Run statement (Cmd+Enter)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))
+                    .child(
+                        Icon::new(if self.running { IconName::LoaderCircle } else { IconName::Play })
+                            .xsmall()
+                            .text_color(gpui_kit::white()),
+                    )
+                    .child(if self.running { "Running" } else { "Run" }),
             )
             .when(self.running, |el| {
                 el.child(
@@ -267,7 +453,7 @@ impl Render for QueryTab {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Ctrl+Space or just type for completions"),
+                    .child("Suggestions appear as you type · Ctrl+Space to show them · Tab to accept"),
             );
 
         let results = div()
@@ -314,7 +500,36 @@ impl Render for QueryTab {
                         .child(
                             resizable_panel()
                                 .size(px(260.))
-                                .child(Editor::new(&self.editor).bordered(false).h_full()),
+                                .child(h_resizable("editor-split")
+                                    .child(resizable_panel().child(
+                                    div()
+                                        .size_full()
+                                        // Tab accepts the highlighted completion, like Enter.
+                                        .capture_action({
+                                            let editor = self.editor.clone();
+                                            move |_: &IndentInline, window, cx| {
+                                                let accepted = editor.update(cx, |e, cx| {
+                                                    e.completion_menu_state().open
+                                                        && e.route_overlay_action(
+                                                            Box::new(Enter { secondary: false, shift: false }),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                });
+                                                if accepted {
+                                                    cx.stop_propagation();
+                                                }
+                                            }
+                                        })
+                                        .child(Editor::new(&self.editor).bordered(false).h_full()),
+                                    ))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(280.))
+                                            .size_range(px(160.)..px(600.))
+                                            .child(tables_pane),
+                                    ),
+                                ),
                         )
                         .child(resizable_panel().child(results)),
                 ),

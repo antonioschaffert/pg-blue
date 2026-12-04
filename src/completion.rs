@@ -13,6 +13,7 @@ use lsp_types::{
 };
 
 use crate::db::{RelKind, Relation, Schema};
+use crate::json_shape::JsonShape;
 
 pub type SharedSchema = Rc<RefCell<Schema>>;
 
@@ -135,6 +136,55 @@ fn referenced_relations<'a>(sql: &str, schema: &'a Schema) -> HashMap<String, &'
     map
 }
 
+/// A relation referenced by a query, with the aliases it goes by.
+pub struct QueryRelation {
+    pub relation: Relation,
+    pub aliases: Vec<String>,
+}
+
+/// Relations referenced in `sql`, in the order they first appear.
+pub fn query_relations(sql: &str, schema: &Schema) -> Vec<QueryRelation> {
+    let refs = referenced_relations(sql, schema);
+    let mut out: Vec<QueryRelation> = Vec::new();
+    for (key, rel) in refs {
+        let alias = (key != rel.name.to_lowercase()).then_some(key);
+        match out
+            .iter_mut()
+            .find(|q| q.relation.schema == rel.schema && q.relation.name == rel.name)
+        {
+            Some(q) => q.aliases.extend(alias),
+            None => out.push(QueryRelation {
+                relation: rel.clone(),
+                aliases: alias.into_iter().collect(),
+            }),
+        }
+    }
+    let sql_lc = sql.to_lowercase();
+    out.sort_by_key(|q| sql_lc.find(&q.relation.name.to_lowercase()).unwrap_or(usize::MAX));
+    for q in &mut out {
+        q.aliases.sort();
+    }
+    out
+}
+
+/// The identifier being typed at `offset` (empty if none).
+pub fn word_at(sql: &str, offset: usize) -> String {
+    let before = &sql[..offset.min(sql.len())];
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(before.len());
+    before[start..].to_string()
+}
+
+/// Inserts `name` as an identifier, quoting it if needed.
+pub fn quoted_ident(name: &str) -> String {
+    ident(name)
+}
+
 fn match_case(word: &str, typed: &str) -> String {
     if typed.chars().any(|c| c.is_uppercase()) || typed.is_empty() {
         word.to_string()
@@ -143,20 +193,22 @@ fn match_case(word: &str, typed: &str) -> String {
     }
 }
 
-fn needs_quotes(ident: &str) -> bool {
-    ident.is_empty()
-        || ident.chars().next().is_some_and(|c| c.is_ascii_digit())
-        || !ident
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+thread_local! {
+    /// Dialect of the schema the current completion request is for. Completion
+    /// and the tables pane run on the UI thread, one request at a time.
+    static DIALECT: std::cell::Cell<crate::db::Dialect> = const { std::cell::Cell::new(crate::db::Dialect::Postgres) };
+}
+
+/// Runs `f` with identifiers quoted for `dialect`.
+pub fn with_dialect<T>(dialect: crate::db::Dialect, f: impl FnOnce() -> T) -> T {
+    let prev = DIALECT.with(|d| d.replace(dialect));
+    let out = f();
+    DIALECT.with(|d| d.set(prev));
+    out
 }
 
 fn ident(name: &str) -> String {
-    if needs_quotes(name) {
-        crate::db::quote_ident(name)
-    } else {
-        name.to_string()
-    }
+    DIALECT.with(|d| d.get()).ident(name)
 }
 
 struct Candidate {
@@ -169,7 +221,34 @@ struct Candidate {
 
 /// Returns the completion candidates for the cursor position, as
 /// (replace_start_offset, candidates).
+/// Keywords after which a bare space should pop up suggestions.
+const SPACE_CONTEXT: &[&str] = &[
+    "select", "where", "and", "or", "on", "by", "having", "set", "from", "join", "into", "update",
+    "distinct", "returning", "when", "then", "else", "not",
+];
+
+#[cfg(test)]
 fn candidates(sql: &str, offset: usize, schema: &Schema) -> (usize, Vec<Candidate>) {
+    candidates_with(sql, offset, schema, false)
+}
+
+/// `auto`: the request came from typing a separator (`,`, `(`, space) rather
+/// than a letter or Ctrl+Space. With nothing typed yet, only offer what fits
+/// the spot (columns after `,`/`select`, tables after `from`) instead of every
+/// keyword, and offer nothing at all after arbitrary whitespace.
+fn candidates_with(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (usize, Vec<Candidate>) {
+    with_dialect(schema.dialect, || candidates_inner(sql, offset, schema, auto))
+}
+
+fn candidates_inner(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (usize, Vec<Candidate>) {
+    // `->` / `->>` key completion uses Postgres JSON syntax.
+    let json = if schema.dialect.has_jsonb() { json_context(sql, offset) } else { None };
+    if let Some(ctx) = json {
+        let items = json_shape_at(&ctx, sql, schema)
+            .map(|shape| json_candidates(&ctx, shape))
+            .unwrap_or_default();
+        return (ctx.arrow_start, items);
+    }
     let before = &sql[..offset];
     // The word being typed (no dots).
     let word_start = before
@@ -227,6 +306,21 @@ fn candidates(sql: &str, offset: usize, schema: &Schema) -> (usize, Vec<Candidat
         .unwrap_or_default();
     let wants_relation = RELATION_CONTEXT.contains(&prev_kw.as_str());
 
+    // What precedes the cursor once the typed word and whitespace are skipped.
+    let prev_char = before[..word_start].trim_end().chars().last();
+    let after_separator = matches!(prev_char, Some(',') | Some('('));
+    let columns_only = auto && typed.is_empty();
+    if columns_only {
+        let prev_is_keyword = before[..word_start]
+            .trim_end()
+            .rsplit(|c: char| !is_ident_char(c))
+            .next()
+            .is_some_and(|w| SPACE_CONTEXT.contains(&w.to_lowercase().as_str()));
+        if !after_separator && !prev_is_keyword {
+            return (word_start, Vec::new());
+        }
+    }
+
     if !wants_relation {
         let mut seen = std::collections::HashSet::new();
         for rel in refs.values() {
@@ -244,8 +338,12 @@ fn candidates(sql: &str, offset: usize, schema: &Schema) -> (usize, Vec<Candidat
             }
         }
     }
+    if columns_only && !wants_relation {
+        // `select a, |` or `where |`: columns of the tables in the query.
+        return (word_start, filter(out, &typed_lc));
+    }
     for r in schema.relations() {
-        out.push(relation_candidate(r, r.schema != "public", if wants_relation { 0 } else { 1 }));
+        out.push(relation_candidate(r, r.schema != schema.default_schema(), if wants_relation { 0 } else { 1 }));
     }
     if wants_relation {
         for s in schema.schemas.keys() {
@@ -278,6 +376,170 @@ fn candidates(sql: &str, offset: usize, schema: &Schema) -> (usize, Vec<Candidat
         }
     }
     (word_start, filter(out, &typed_lc))
+}
+
+/// A cursor positioned after a JSON key operator, e.g. `attributes->'dims'->'w|`.
+#[derive(Debug, PartialEq)]
+struct JsonContext {
+    /// Qualifier before the column (`p` in `p.attributes`), if any.
+    qualifier: Option<String>,
+    column: String,
+    /// Keys already navigated, outermost first.
+    path: Vec<String>,
+    /// Text of the key being typed, without the opening quote.
+    typed: String,
+    /// Byte offset where the replacement starts (the opening quote, if typed).
+    start: usize,
+    /// The key is already inside an open `'...` literal.
+    quoted: bool,
+    /// The closing quote right after the cursor (auto-inserted by the editor).
+    closing_quote: bool,
+    /// Offset of the `->`/`->>` right before the key, and whether it is `->>`.
+    arrow_start: usize,
+    text_arrow: bool,
+}
+
+fn skip_ws_back(s: &str, mut i: usize) -> usize {
+    while i > 0 && s.as_bytes()[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+/// Parses an identifier ending at `end`, returning (start, name).
+fn ident_back(s: &str, end: usize) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    if end > 0 && b[end - 1] == b'"' {
+        let open = s[..end - 1].rfind('"')?;
+        return Some((open, s[open + 1..end - 1].to_string()));
+    }
+    let start = s[..end]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map(|(i, _)| i)?;
+    Some((start, s[start..end].to_lowercase()))
+}
+
+/// Strips a trailing `->` / `->>` (not `#>`), returning the offset before it.
+fn strip_arrow(s: &str, end: usize) -> Option<usize> {
+    let e = skip_ws_back(s, end);
+    let t = &s[..e];
+    let t = t.strip_suffix("->>").or_else(|| t.strip_suffix("->"))?;
+    if t.ends_with('#') || t.ends_with('-') {
+        return None;
+    }
+    Some(t.len())
+}
+
+fn json_context(sql: &str, offset: usize) -> Option<JsonContext> {
+    let before = &sql[..offset];
+    // The key being typed: either `'partial` inside a literal or a bare prefix.
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| *c != '\'' && !c.is_whitespace() && *c != '>')
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(offset);
+    let quoted = word_start > 0 && before.as_bytes()[word_start - 1] == b'\'';
+    let start = if quoted { word_start - 1 } else { word_start };
+    let typed = before[word_start..].to_string();
+    if !quoted && !typed.chars().all(is_ident_char) {
+        return None;
+    }
+
+    // Walk back over `-> 'key'` segments to the column.
+    let mut path = Vec::new();
+    let arrow_start = strip_arrow(before, start)?;
+    let text_arrow = before[arrow_start..start].trim_end().ends_with("->>");
+    let mut end = arrow_start;
+    loop {
+        let e = skip_ws_back(before, end);
+        let b = before.as_bytes();
+        if e > 0 && b[e - 1] == b'\'' {
+            let open = before[..e - 1].rfind('\'')?;
+            path.push(before[open + 1..e - 1].replace("''", "'"));
+            end = strip_arrow(before, open)?;
+            continue;
+        }
+        if e > 0 && b[e - 1].is_ascii_digit() {
+            // Array index: `-> 0`. Descend into the element shape.
+            let digits = before[..e].trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            path.push("#".into());
+            end = strip_arrow(before, digits)?;
+            continue;
+        }
+        let (col_start, column) = ident_back(before, e)?;
+        let qualifier = before[..col_start]
+            .strip_suffix('.')
+            .and_then(|q| ident_back(q, q.len()))
+            .map(|(_, q)| q);
+        path.reverse();
+        let closing_quote = quoted && sql[offset..].starts_with('\'');
+        return Some(JsonContext {
+            qualifier,
+            column,
+            path,
+            typed,
+            start,
+            quoted,
+            closing_quote,
+            arrow_start,
+            text_arrow,
+        });
+    }
+}
+
+/// Resolves the JSON shape at `ctx.path` for the column the cursor refers to.
+fn json_shape_at<'a>(ctx: &JsonContext, sql: &str, schema: &'a Schema) -> Option<&'a JsonShape> {
+    let refs = referenced_relations(sql, schema);
+    let rels: Vec<&Relation> = match &ctx.qualifier {
+        Some(q) => refs.get(q).copied().or_else(|| schema.find(None, q)).into_iter().collect(),
+        None => refs.values().copied().collect(),
+    };
+    let mut shape = rels.iter().find_map(|r| {
+        let col = r.columns.iter().find(|c| c.name.to_lowercase() == ctx.column.to_lowercase())?;
+        schema.json.get(&(r.schema.clone(), r.name.clone(), col.name.clone()))
+    })?;
+    for key in &ctx.path {
+        shape = if key == "#" {
+            shape.items.as_deref()?
+        } else {
+            shape.keys.get(key)?
+        };
+    }
+    Some(shape)
+}
+
+fn json_candidates(ctx: &JsonContext, shape: &JsonShape) -> Vec<Candidate> {
+    let typed_lc = ctx.typed.to_lowercase();
+    let mut out: Vec<(f32, Candidate)> = shape
+        .keys
+        .iter()
+        .filter(|(k, _)| typed_lc.is_empty() || k.to_lowercase().contains(&typed_lc))
+        .map(|(k, child)| {
+            let presence = shape.presence(k);
+            let detail = if presence < 0.995 {
+                format!("{} · {:.0}%", child.type_label(), presence * 100.0)
+            } else {
+                child.type_label()
+            };
+            let literal = format!("'{}'", k.replace('\'', "''"));
+            let literal = if ctx.closing_quote { literal[..literal.len() - 1].to_string() } else { literal };
+            let leaf = child.keys.is_empty() && child.items.is_none();
+            // Leaves get `->>` so they compare as text (`->'color' = 'green'` is a
+            // json parse error); objects and arrays keep `->` to keep navigating.
+            let arrow = if leaf || ctx.text_arrow { "->>" } else { "->" };
+            let insert = format!("{arrow}{literal}");
+            let kind = if leaf { CompletionItemKind::PROPERTY } else { CompletionItemKind::STRUCT };
+            let prefix = k.to_lowercase().starts_with(&typed_lc);
+            (-presence - if prefix { 1.0 } else { 0.0 }, Candidate { label: k.clone(), insert, kind, detail: Some(detail), rank: 0 })
+        })
+        .collect();
+    out.sort_by(|(a, ca), (b, cb)| a.total_cmp(b).then_with(|| ca.label.cmp(&cb.label)));
+    out.into_iter().map(|(_, c)| c).take(150).collect()
 }
 
 fn relation_candidate(r: &Relation, qualified: bool, rank: u8) -> Candidate {
@@ -333,7 +595,7 @@ impl CompletionProvider for SqlCompletion {
         &self,
         text: &Rope,
         offset: usize,
-        _trigger: CompletionContext,
+        trigger: CompletionContext,
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
@@ -343,7 +605,9 @@ impl CompletionProvider for SqlCompletion {
             return Task::ready(Ok(CompletionResponse::Array(vec![])));
         }
         let schema = self.schema.borrow();
-        let (start, cands) = candidates(&sql, offset, &schema);
+        let typed_separator = trigger.trigger_kind == lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER
+            && sql[..offset].chars().last().is_some_and(|c| c == ',' || c == '(' || c.is_whitespace());
+        let (start, cands) = candidates_with(&sql, offset, &schema, typed_separator);
         let range = LspRange {
             start: text.offset_to_position(start),
             end: text.offset_to_position(offset),
@@ -367,7 +631,11 @@ impl CompletionProvider for SqlCompletion {
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         let mut chars = new_text.chars();
         match (chars.next(), chars.next()) {
-            (Some(c), None) => is_ident_char(c) || c == '.',
+            (Some(c), None) => {
+                is_ident_char(c) || matches!(c, '.' | '>' | '\'' | ',' | '(' | ' ')
+            }
+            // The editor auto-closes quotes, inserting `''` in one edit.
+            (Some('\''), Some('\'')) => chars.next().is_none(),
             _ => false,
         }
     }
@@ -389,6 +657,7 @@ mod tests {
                 .map(|c| ColumnInfo {
                     name: c.to_string(),
                     data_type: "text".into(),
+                    ..Default::default()
                 })
                 .collect(),
             estimated_rows: 0,
@@ -400,6 +669,24 @@ mod tests {
                 rel("public", "orders", &["id", "customer_id", "status"]),
             ],
         );
+        s.schemas.get_mut("public").unwrap().push(Relation {
+            schema: "public".into(),
+            name: "products".into(),
+            kind: RelKind::Table,
+            columns: vec![
+                ColumnInfo { name: "id".into(), data_type: "integer".into(), ..Default::default() },
+                ColumnInfo { name: "attributes".into(), data_type: "jsonb".into(), ..Default::default() },
+            ],
+            estimated_rows: 0,
+        });
+        let mut shape = crate::json_shape::JsonShape::default();
+        for doc in [
+            r#"{"color":"red","weight":1,"dims":{"w":1,"h":2},"variants":[{"size":"S"}]}"#,
+            r#"{"color":"blue","weight":2,"dims":{"w":3}}"#,
+        ] {
+            shape.add(&serde_json::from_str(doc).unwrap());
+        }
+        s.json.insert(("public".into(), "products".into(), "attributes".into()), shape);
         s.schemas.insert(
             "analytics".into(),
             vec![rel("analytics", "daily_revenue", &["day", "revenue_cents"])],
@@ -439,6 +726,78 @@ mod tests {
     fn columns_of_referenced_tables_rank_first() {
         let l = labels("select em| from customers");
         assert_eq!(l.first().map(String::as_str), Some("email"));
+    }
+
+    fn json(sql: &str) -> (usize, Vec<(String, String)>) {
+        let offset = sql.find('|').unwrap();
+        let sql = sql.replace('|', "");
+        let (start, c) = candidates(&sql, offset, &schema());
+        (start, c.into_iter().map(|c| (c.label, c.insert)).collect())
+    }
+
+    #[test]
+    fn json_keys_after_arrow() {
+        let (start, c) = json("select * from products where attributes->|");
+        assert_eq!(start, "select * from products where attributes".len());
+        // Keys present in every row come first; scalar leaves switch to `->>`.
+        assert_eq!(c[0], ("color".into(), "->>'color'".into()));
+        let dims = c.iter().find(|(l, _)| l == "dims").unwrap();
+        assert_eq!(dims.1, "->'dims'");
+        assert!(c.iter().any(|(l, _)| l == "variants"));
+    }
+
+    #[test]
+    fn json_keys_inside_auto_closed_quote() {
+        let (start, c) = json("select attributes->>'we|' from products");
+        assert_eq!(start, "select attributes".len());
+        assert_eq!(c, vec![("weight".into(), "->>'weight".into())]);
+    }
+
+    #[test]
+    fn json_nested_paths_with_alias() {
+        let (_, c) = json("select p.attributes->'dims'->| from products p");
+        let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["w", "h"]);
+        let (_, c) = json("select attributes->'variants'->0->>'|' from products");
+        assert_eq!(c, vec![("size".into(), "->>'size".into())]);
+    }
+
+    #[test]
+    fn plain_strings_are_not_json() {
+        assert!(json_context("select * from products where name = 'ab", 39).is_none());
+        let (_, c) = json("select * from products where attributes = 'x|'");
+        assert!(c.is_empty());
+    }
+
+    fn auto_labels(sql: &str) -> Vec<String> {
+        let offset = sql.find('|').unwrap();
+        let sql = sql.replace('|', "");
+        candidates_with(&sql, offset, &schema(), true).1.into_iter().map(|c| c.label).collect()
+    }
+
+    #[test]
+    fn comma_offers_columns() {
+        let l = auto_labels("select id,| from customers");
+        assert_eq!(l, vec!["id", "email", "full_name"]);
+        let l = auto_labels("select id, | from customers");
+        assert_eq!(l, vec!["id", "email", "full_name"]);
+    }
+
+    #[test]
+    fn space_after_keyword_only() {
+        assert!(auto_labels("select * from customers where |").contains(&"email".to_string()));
+        let tables = auto_labels("select * from |");
+        assert!(tables.contains(&"customers".to_string()));
+        assert!(!tables.iter().any(|t| t == "SELECT" || t.ends_with("()")), "only relations after FROM");
+        assert!(auto_labels("select * from customers c |").is_empty());
+        assert!(auto_labels("select email = |").is_empty());
+    }
+
+    #[test]
+    fn query_relations_with_aliases() {
+        let q = query_relations("select * from orders o join customers on true", &schema());
+        let names: Vec<_> = q.iter().map(|q| (q.relation.name.as_str(), q.aliases.clone())).collect();
+        assert_eq!(names, vec![("orders", vec!["o".to_string()]), ("customers", vec![])]);
     }
 
     #[test]

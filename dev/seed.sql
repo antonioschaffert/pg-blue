@@ -39,6 +39,10 @@ FROM generate_series(1, 5000) g;
 INSERT INTO products (sku, name, price_cents, tags, attributes)
 SELECT 'SKU-' || lpad(g::text, 5, '0'), 'Product ' || g, 199 + (g * 37) % 20000,
        ARRAY['tag' || g % 5, 'tag' || g % 7], jsonb_build_object('color', (ARRAY['red','blue','green'])[1 + g % 3], 'weight', g % 50)
+         || jsonb_build_object('dims', jsonb_build_object('w', 10 + g % 30, 'h', 5 + g % 20, 'unit', 'cm'))
+         || CASE WHEN g % 4 = 0 THEN jsonb_build_object('variants', jsonb_build_array(
+              jsonb_build_object('size', 'S', 'stock', g % 9), jsonb_build_object('size', 'L', 'stock', g % 5)))
+            ELSE '{}'::jsonb END
 FROM generate_series(1, 800) g;
 INSERT INTO orders (customer_id, status, total_cents, placed_at, notes)
 SELECT 1 + g % 5000, (ARRAY['pending','paid','shipped','cancelled'])[1 + g % 4], 500 + (g * 91) % 50000,

@@ -12,7 +12,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::{
-    config::{self, ConnectionConfig},
+    config::{self, ConnectionConfig, DbKind},
     db::{self, Db, SharedDb},
     table_tab::format_error,
 };
@@ -35,6 +35,10 @@ struct Fields {
 
 pub struct ConnectView {
     saved: Vec<ConnectionConfig>,
+    /// Database type for the connection being edited.
+    kind: DbKind,
+    /// Badge choice for the connection being edited (see `ConnectionConfig::env`).
+    env: String,
     fields: Fields,
     connecting: bool,
     error: Option<SharedString>,
@@ -74,10 +78,23 @@ impl ConnectView {
                 }
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
+        let mut subscriptions = subscriptions;
+        // A pasted mysql:// or postgres:// URL switches the type automatically.
+        subscriptions.push(cx.subscribe_in(&fields.url, window, |this, url, ev: &InputEvent, window, cx| {
+            if let InputEvent::Change = ev {
+                if let Some(kind) = DbKind::from_url(&url.read(cx).value()) {
+                    if kind != this.kind {
+                        this.set_kind(kind, window, cx);
+                    }
+                }
+            }
+        }));
 
         let saved = config::load();
-        let this = Self {
+        let mut this = Self {
+            kind: DbKind::Postgres,
+            env: String::new(),
             saved,
             fields,
             connecting: false,
@@ -87,6 +104,8 @@ impl ConnectView {
         };
         if let Some(first) = this.saved.first().cloned() {
             this.fill(&first, window, cx);
+            this.env = first.env.clone();
+            this.set_kind(first.kind, window, cx);
         }
         this.fields.url.update(cx, |f, cx| f.focus(window, cx));
         this
@@ -118,7 +137,122 @@ impl ConnectView {
             user: v(&f.user),
             password: f.password.read(cx).value().to_string(),
             database: v(&f.database),
+            env: self.env.clone(),
+            keychain: false,
+            kind: self.kind,
         }
+    }
+
+    /// Switches the database type and its placeholder hints.
+    fn set_kind(&mut self, kind: DbKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = kind;
+        let f = &self.fields;
+        for (input, hint) in [
+            (&f.url, kind.url_example().to_string()),
+            (&f.port, kind.default_port().to_string()),
+            (&f.user, kind.default_user().to_string()),
+            (&f.database, if kind == DbKind::Postgres { "postgres".into() } else { "database".into() }),
+        ] {
+            input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn render_kind_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().font_medium().child("Database"))
+            .child(div().flex().gap_1().children(DbKind::ALL.into_iter().enumerate().map(|(i, kind)| {
+                let selected = kind == self.kind;
+                div()
+                    .id(("kind", i))
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected { crate::style::brand() } else { theme.border })
+                    .when(selected, |s| s.bg(crate::style::brand().opacity(0.15)).font_semibold())
+                    .hover(|s| s.bg(crate::style::row_hover(theme.is_dark())))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_kind(kind, window, cx)))
+                    .child(kind.label())
+            })))
+    }
+
+    /// The badge picker: Auto (from the name), the four environments, a few
+    /// custom colors, and None. The choice is saved with the connection.
+    fn render_badge_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let name = self.fields.name.read(cx).value().to_string();
+        let mut options: Vec<(String, String, Option<Hsla>)> = vec![("auto".into(), "Auto".into(), None)];
+        for (key, env) in [
+            ("dev", crate::style::Env::Dev),
+            ("qa", crate::style::Env::Qa),
+            ("staging", crate::style::Env::Staging),
+            ("prod", crate::style::Env::Prod),
+        ] {
+            options.push((key.into(), env.label().into(), Some(env.color())));
+        }
+        for (label, rgb) in crate::style::CUSTOM_COLORS {
+            options.push((format!("#{rgb:06x}"), label.to_string(), Some(gpui_kit::rgb(*rgb).into())));
+        }
+        options.push(("none".into(), "None".into(), None));
+        let current = if self.env.is_empty() { "auto".to_string() } else { self.env.clone() };
+        let preview = crate::style::badge_for(&self.env, &name);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_medium()
+                    .child("Badge")
+                    .child(match preview {
+                        Some(b) => div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .font_bold()
+                            .text_color(gpui_kit::white())
+                            .bg(b.color)
+                            .child(b.label)
+                            .into_any_element(),
+                        None => div().text_color(theme.muted_foreground).child("no badge").into_any_element(),
+                    }),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(options.into_iter().enumerate().map(|(i, (key, label, color))| {
+                let selected = key == current;
+                let k = key.clone();
+                div()
+                    .id(("badge-opt", i))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected { color.unwrap_or(crate::style::brand()) } else { theme.border })
+                    .when(selected, |s| s.bg(color.unwrap_or(crate::style::brand()).opacity(0.18)))
+                    .hover(|s| s.bg(crate::style::row_hover(theme.is_dark())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.env = if k == "auto" { String::new() } else { k.clone() };
+                        cx.notify();
+                    }))
+                    .when_some(color, |el, c| el.child(div().size(px(8.)).rounded_full().bg(c)))
+                    .child(label)
+            })))
     }
 
     /// Connects straight away (used for `PGBLUE_URL` and saved connections).
@@ -171,7 +305,7 @@ impl ConnectView {
                     .font_semibold()
                     .text_color(theme.muted_foreground)
                     .pb_1()
-                    .child("SAVED CONNECTIONS"),
+                    .child(format!("SAVED CONNECTIONS ({})", self.saved.len())),
             )
             .when(self.saved.is_empty(), |el| {
                 el.child(
@@ -195,22 +329,35 @@ impl ConnectView {
                     .py_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.accent))
+                    .hover(|s| s.bg(crate::style::row_hover(theme.is_dark())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         this.fill(&c_click, window, cx);
+                        this.env = c_click.env.clone();
+                        this.set_kind(c_click.kind, window, cx);
                         if ev.click_count() >= 2 {
                             this.connect_with(c_dbl.clone(), true, cx);
                         }
                     }))
-                    .child(Icon::new(IconName::HardDrive).small().text_color(theme.primary))
-                    .child(
+                    .child(Icon::new(IconName::HardDrive).small().text_color(crate::style::brand()))
+                    .child({
+                        let target = config::target_summary(c);
+                        let show_target = !target.is_empty() && target != c.display_name();
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
-                            .truncate()
-                            .child(c.display_name()),
-                    )
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().truncate().child(c.display_name()))
+                            .when(show_target, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(target),
+                                )
+                            })
+                    })
                     .child(
                         Button::new(("forget", ix))
                             .xsmall()
@@ -247,6 +394,7 @@ impl Render for ConnectView {
             .flex_col()
             .gap_3()
             .w(px(440.))
+            .child(self.render_kind_picker(cx))
             .child(field("Name (optional)", &f.name))
             .child(field("Connection URL", &f.url))
             .child(
@@ -274,7 +422,16 @@ impl Render for ConnectView {
                     .child(field("User", &f.user))
                     .child(field("Password", &f.password)),
             )
+            .when(crate::secrets::available(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Passwords are stored encrypted in the macOS Keychain, never in the settings file."),
+                )
+            })
             .child(field("Database", &f.database))
+            .child(self.render_badge_picker(cx))
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
@@ -287,19 +444,38 @@ impl Render for ConnectView {
                 )
             })
             .child(
-                Button::new("connect")
-                    .primary()
-                    .label(if self.connecting { "Connecting…" } else { "Connect" })
-                    .loading(self.connecting)
-                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                div()
+                    .id("connect")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .h(px(36.))
+                    .rounded_md()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(gpui_kit::white())
+                    .border_1()
+                    .border_color(crate::style::primary_border())
+                    .shadow_md()
+                    .bg(crate::style::primary_button(false))
+                    .hover(|s| s.bg(crate::style::primary_button(true)))
+                    .cursor_pointer()
+                    .when(self.connecting, |s| s.opacity(0.7))
+                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
+                    .when(self.connecting, |el| {
+                        el.child(Icon::new(IconName::LoaderCircle).xsmall().text_color(gpui_kit::white()))
+                    })
+                    .child(if self.connecting { "Connecting…" } else { "Connect" }),
             );
+        let dark = theme.is_dark();
 
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme.background)
+            .bg(crate::style::backdrop(dark))
             .text_color(theme.foreground)
             .child(
                 div()
@@ -309,22 +485,48 @@ impl Render for ConnectView {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_2xl().font_bold().child("pg-blue"))
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                img(crate::style::logo())
+                                    .size(px(72.))
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(crate::style::card_border(dark)),
+                            )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("A fast Postgres client. Connect to get started."),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .text_2xl()
+                                            .font_bold()
+                                            .child("pg-")
+                                            .child(div().text_color(crate::style::brand()).child("blue")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("A fast Postgres client. Connect to get started."),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_8()
+                            .p_6()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(crate::style::card_border(dark))
+                            .bg(crate::style::card(dark))
+                            .shadow_lg()
                             .child(self.render_saved(cx))
-                            .child(div().w(px(1.)).bg(theme.border))
+                            .child(div().w(px(1.)).bg(crate::style::divider()))
                             .child(form),
                     ),
             )

@@ -5,6 +5,7 @@ use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     resizable::{h_resizable, resizable_panel},
@@ -16,7 +17,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use crate::{
     completion::SharedSchema,
     db::{self, RelKind, Schema, SharedDb},
-    query_tab::QueryTab,
+    query_tab::{QueryEdited, QueryTab},
+    saved_queries::{self, SavedQuery},
+    suggest::SuggestionCache,
     table_tab::{TableTab, format_error},
 };
 
@@ -36,6 +39,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some(CONTEXT)),
         KeyBinding::new(key!("shift-r"), ReloadSchema, Some(CONTEXT)),
+        // gpui-kit ships ShowCompletions unbound; open the menu on demand.
+        KeyBinding::new(
+            "ctrl-space",
+            gpui_kit::component::input::ShowCompletions,
+            Some("Input && mode == editor"),
+        ),
     ]);
 }
 
@@ -63,7 +72,9 @@ impl Tab {
 #[derive(Clone)]
 enum SidebarRow {
     Schema { name: String, count: usize, collapsed: bool },
-    Relation { schema: String, name: String, kind: RelKind, rows: i64 },
+    Relation { schema: String, name: String, kind: RelKind, rows: i64, expanded: bool },
+    /// A column under an expanded relation.
+    Column { name: String, data_type: String, pk: bool, fk: Option<String>, not_null: bool },
 }
 
 pub struct Workspace {
@@ -73,6 +84,8 @@ pub struct Workspace {
     schema_error: Option<SharedString>,
     filter: Entity<InputState>,
     collapsed: HashSet<String>,
+    /// Relations expanded to show their columns, as (schema, name).
+    expanded: HashSet<(String, String)>,
     rows: Rc<Vec<SidebarRow>>,
     selected_row: Option<usize>,
     list_scroll: UniformListScrollHandle,
@@ -82,10 +95,17 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
+    _json_task: Option<Task<()>>,
+    suggestions: Rc<RefCell<SuggestionCache>>,
+    /// Pending debounced autosave of the query tabs.
+    _save_task: Option<Task<()>>,
+    /// Subscriptions to each query tab's edits, kept alive with the tab.
+    _query_subs: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(db: SharedDb, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let label = db.label.clone();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Jump to table…  (Cmd+P)"));
         let subscriptions = vec![cx.subscribe_in(
             &filter,
@@ -112,6 +132,7 @@ impl Workspace {
             schema_error: None,
             filter,
             collapsed: HashSet::new(),
+            expanded: HashSet::new(),
             rows: Rc::new(Vec::new()),
             selected_row: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -121,10 +142,72 @@ impl Workspace {
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             _task: None,
+            _json_task: None,
+            suggestions: Rc::new(RefCell::new(SuggestionCache::open(&label))),
+            _save_task: None,
+            _query_subs: Vec::new(),
         };
         this.reload_schema(cx);
-        this.new_query(window, cx);
+        // Reopen the query tabs saved for this connection, or start a fresh one.
+        let saved = saved_queries::load(&label);
+        if saved.tabs.is_empty() {
+            this.new_query(window, cx);
+        } else {
+            for q in saved.tabs {
+                this.open_query(Some(q.title), q.sql, window, cx);
+            }
+            this.active = 0;
+        }
         this
+    }
+
+    pub fn label(&self) -> &str {
+        &self.db.label
+    }
+
+    /// The connection's badge (picked on the connect form, or guessed from its name).
+    pub fn badge(&self) -> Option<crate::style::Badge> {
+        crate::style::badge_for(&self.db.env, &self.db.label)
+    }
+
+    /// Saves every query tab for this connection, ~0.5s after the last change.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self._save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| this.save_queries_now(cx)).ok();
+        }));
+    }
+
+    /// Writes the query tabs to disk immediately (also used when closing).
+    pub fn save_queries_now(&mut self, cx: &App) {
+        let tabs: Vec<SavedQuery> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                Tab::Query(q) => {
+                    let q = q.read(cx);
+                    Some(SavedQuery { title: q.title.clone(), sql: q.sql(cx) })
+                }
+                Tab::Table(_) => None,
+            })
+            .collect();
+        if let Err(err) = saved_queries::save(&self.db.label, tabs) {
+            eprintln!("could not save queries: {err}");
+        }
+    }
+
+    /// Samples json/jsonb columns in the background for key completion.
+    fn load_json_shapes(&mut self, columns: Vec<db::JsonColumn>, cx: &mut Context<Self>) {
+        if columns.is_empty() {
+            self._json_task = None;
+            return;
+        }
+        let db = self.db.clone();
+        let handle = db::spawn(async move { db.load_json_shapes(columns).await });
+        self._json_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(shapes) = handle.await else { return };
+            this.update(cx, |this, _| this.schema.borrow_mut().json = shapes).ok();
+        }));
     }
 
     fn reload_schema(&mut self, cx: &mut Context<Self>) {
@@ -149,7 +232,9 @@ impl Workspace {
                                 .cloned()
                                 .collect();
                         }
+                        let json_columns = schema.json_columns();
                         *this.schema.borrow_mut() = schema;
+                        this.load_json_shapes(json_columns, cx);
                     }
                     Ok(Err(err)) => this.schema_error = Some(format_error(&err).into()),
                     Err(err) => this.schema_error = Some(err.to_string().into()),
@@ -194,12 +279,36 @@ impl Workspace {
                     });
                 }
                 for r in matching {
+                    let key = (r.schema.clone(), r.name.clone());
+                    let expanded = self.expanded.contains(&key);
                     rows.push(SidebarRow::Relation {
                         schema: r.schema.clone(),
                         name: r.name.clone(),
                         kind: r.kind,
                         rows: r.estimated_rows,
+                        expanded,
                     });
+                    if expanded {
+                        let pk = schema.primary_keys.get(&key);
+                        for c in &r.columns {
+                            let fk = schema
+                                .foreign_keys
+                                .iter()
+                                .find(|f| {
+                                    f.from_schema == r.schema
+                                        && f.from_table == r.name
+                                        && f.from_columns.iter().any(|fc| fc == &c.name)
+                                })
+                                .map(|f| f.to_table.clone());
+                            rows.push(SidebarRow::Column {
+                                name: c.name.clone(),
+                                data_type: c.data_type.clone(),
+                                pk: pk.is_some_and(|pk| pk.contains(&c.name)),
+                                fk,
+                                not_null: c.not_null,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -225,8 +334,33 @@ impl Workspace {
             SidebarRow::Relation { schema, name, rows, .. } => {
                 self.open_table(schema, name, rows, window, cx);
             }
+            SidebarRow::Column { name, .. } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(name));
+            }
         }
         cx.notify();
+    }
+
+    /// Shows or hides a relation's columns in the sidebar.
+    fn toggle_expanded(&mut self, schema: String, name: String, cx: &mut Context<Self>) {
+        let key = (schema, name);
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
+    /// Right/Left arrow on the selected relation expands/collapses it.
+    fn set_selected_expanded(&mut self, expand: bool, cx: &mut Context<Self>) {
+        let Some(SidebarRow::Relation { schema, name, expanded, .. }) =
+            self.selected_row.and_then(|ix| self.rows.get(ix)).cloned()
+        else {
+            return;
+        };
+        if expanded != expand {
+            self.toggle_expanded(schema, name, cx);
+        }
     }
 
     fn open_table(
@@ -255,16 +389,72 @@ impl Workspace {
     }
 
     fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = if self.query_counter == 0 { "select now();\n" } else { "" };
+        self.open_query(None, initial.to_string(), window, cx);
+    }
+
+    /// Opens a query tab with schema-built suggestions for a table, served from
+    /// the on-disk cache when the table hasn't changed since they were built.
+    fn suggest_queries(
+        &mut self,
+        schema_name: &str,
+        name: &str,
+        regenerate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (suggestions, cached) = {
+            let schema = self.schema.borrow();
+            let Some(rel) = schema.find(Some(schema_name), name) else { return };
+            let mut cache = self.suggestions.borrow_mut();
+            if regenerate {
+                cache.forget(rel);
+            }
+            cache.get(rel, &schema)
+        };
+        let header = format!(
+            "-- Suggested queries for {schema_name}.{name}{}\n-- Put the cursor in one and press Cmd+Enter.\n\n",
+            if cached { " (cached)" } else { "" }
+        );
+        let body = suggestions
+            .iter()
+            .map(|s| format!("-- {}\n{}", s.title, s.sql))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.open_query(Some(format!("{name} · suggestions")), format!("{header}{body}\n"), window, cx);
+    }
+
+    /// Opens a tab with one write template (INSERT / UPDATE / DELETE) for a table.
+    fn write_template(&mut self, schema_name: &str, name: &str, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = {
+            let schema = self.schema.borrow();
+            let Some(rel) = schema.find(Some(schema_name), name) else { return };
+            crate::suggest::suggest(rel, &schema).into_iter().find(|s| s.title.starts_with(kind))
+        };
+        let (title, sql) = match found {
+            Some(s) => (format!("{} {name}", kind.to_uppercase()), format!("-- {}\n{}\n", s.title, s.sql)),
+            None => (
+                format!("{} {name}", kind.to_uppercase()),
+                format!("-- No {kind} template for {schema_name}.{name}: it's a view, or has no primary key / id column.\n"),
+            ),
+        };
+        self.open_query(Some(title), sql, window, cx);
+    }
+
+    /// Opens a new query tab, optionally titled, with `sql` in the editor.
+    fn open_query(&mut self, title: Option<String>, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         self.query_counter += 1;
-        let title = format!("Query {}", self.query_counter);
-        let initial = if self.query_counter == 1 { "select now();\n" } else { "" };
+        let title = title.unwrap_or_else(|| format!("Query {}", self.query_counter));
+        let initial = sql.as_str();
         let db = self.db.clone();
         let schema = self.schema.clone();
         let tab = cx.new(|cx| QueryTab::new(db, schema, title, initial, window, cx));
+        self._query_subs.push(cx.subscribe(&tab, |this, _, _: &QueryEdited, cx| this.schedule_save(cx)));
         let focus = tab.read(cx).editor_focus(cx);
         window.focus(&focus, cx);
         self.tabs.push(Tab::Query(tab));
         self.active = self.tabs.len() - 1;
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -272,11 +462,15 @@ impl Workspace {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let was_query = matches!(self.tabs.remove(ix), Tab::Query(_));
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         } else if self.active > ix {
             self.active -= 1;
+        }
+        if was_query {
+            // Closing a query tab removes it from the saved set.
+            self.save_queries_now(cx);
         }
         cx.notify();
     }
@@ -311,6 +505,7 @@ impl Workspace {
     }
 
     fn on_reload_schema(&mut self, _: &ReloadSchema, _: &mut Window, cx: &mut Context<Self>) {
+        self.suggestions.borrow_mut().clear();
         self.reload_schema(cx);
     }
 
@@ -346,6 +541,7 @@ impl Workspace {
             (s.relations().count(), s.schemas.len())
         };
 
+        let workspace = cx.entity().downgrade();
         let list = uniform_list(
             "relations",
             rows.len(),
@@ -399,9 +595,66 @@ impl Workspace {
                                         .text_xs()
                                         .text_color(theme.muted_foreground.opacity(0.7))
                                         .child(count.to_string()),
-                                ),
-                            SidebarRow::Relation { name, kind, rows, .. } => base
-                                .pl_6()
+                                )
+                                .into_any_element(),
+                            SidebarRow::Column { name, data_type, pk, fk, not_null } => {
+                                let badge = |text: &'static str, color: Hsla| {
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_size(px(9.))
+                                        .font_bold()
+                                        .text_color(color)
+                                        .bg(color.opacity(0.15))
+                                        .child(text)
+                                };
+                                base.h(px(22.))
+                                    .pl(px(46.))
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .tooltip({
+                                        let tip = format!(
+                                            "{name}  {data_type}{}{}\nClick to copy the name",
+                                            if *not_null { "  NOT NULL" } else { "" },
+                                            fk.as_ref().map(|t| format!("  → {t}")).unwrap_or_default()
+                                        );
+                                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                    .when(*pk, |el| el.child(badge("PK", theme.yellow)))
+                                    .when(fk.is_some(), |el| el.child(badge("FK", theme.cyan)))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(110.))
+                                            .truncate()
+                                            .text_color(theme.muted_foreground.opacity(0.75))
+                                            .child(short_type(data_type)),
+                                    )
+                                    .into_any_element()
+                            }
+                            SidebarRow::Relation { name, kind, rows, schema: rel_schema, expanded } => base
+                                .pl_1()
+                                .child({
+                                    let (s, n) = (rel_schema.clone(), name.clone());
+                                    div()
+                                        .id(("expand", ix))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(theme.sidebar_border))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_expanded(s.clone(), n.clone(), cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if *expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                })
                                 .child(
                                     Icon::new(match kind {
                                         RelKind::Table => IconName::LayoutDashboard,
@@ -422,7 +675,51 @@ impl Workspace {
                                             .text_color(theme.muted_foreground.opacity(0.6))
                                             .child(short_count(*rows)),
                                     )
-                                }),
+                                })
+                                .context_menu({
+                                    let workspace = workspace.clone();
+                                    let (rel_schema, name) = (rel_schema.clone(), name.clone());
+                                    move |menu: PopupMenu, _window, _cx| {
+                                        let (ws1, ws2, ws3) = (workspace.clone(), workspace.clone(), workspace.clone());
+                                        let (s1, n1) = (rel_schema.clone(), name.clone());
+                                        let (s2, n2) = (rel_schema.clone(), name.clone());
+                                        let (s3, n3) = (rel_schema.clone(), name.clone());
+                                        let write = |label: &'static str, kind: &'static str| {
+                                            let ws = workspace.clone();
+                                            let (s, n) = (rel_schema.clone(), name.clone());
+                                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                                ws.update(cx, |ws, cx| ws.write_template(&s, &n, kind, window, cx)).ok();
+                                            })
+                                        };
+                                        menu.item(
+                                            PopupMenuItem::new("Suggest queries")
+                                                .icon(IconName::Search)
+                                                .on_click(move |_, window, cx| {
+                                                    ws1.update(cx, |ws, cx| ws.suggest_queries(&s1, &n1, false, window, cx)).ok();
+                                                }),
+                                        )
+                                        .item(write("New INSERT", "Insert"))
+                                        .item(write("New UPDATE", "Update"))
+                                        .item(write("New DELETE", "Delete"))
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new("Rebuild suggestions (skip cache)")
+                                                .icon(IconName::RefreshCw)
+                                                .on_click(move |_, window, cx| {
+                                                    ws2.update(cx, |ws, cx| ws.suggest_queries(&s2, &n2, true, window, cx)).ok();
+                                                }),
+                                        )
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new("Open table")
+                                                .icon(IconName::LayoutDashboard)
+                                                .on_click(move |_, window, cx| {
+                                                    ws3.update(cx, |ws, cx| ws.open_table(s3.clone(), n3.clone(), 0, window, cx)).ok();
+                                                }),
+                                        )
+                                    }
+                                })
+                                .into_any_element(),
                         }
                     })
                     .collect::<Vec<_>>()
@@ -446,9 +743,7 @@ impl Workspace {
                     .px_2()
                     .pt_2()
                     .child(
-                        Icon::new(IconName::HardDrive)
-                            .small()
-                            .text_color(theme.primary),
+                        img(crate::style::logo()).size(px(22.)).rounded_md().mr_1(),
                     )
                     .child(
                         div()
@@ -456,7 +751,26 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().font_semibold().truncate().child(self.db.label.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .when_some(self.badge(), |el, b| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .font_bold()
+                                                .text_color(gpui_kit::white())
+                                                .bg(b.color)
+                                                .child(b.label),
+                                        )
+                                    })
+                                    .child(div().text_sm().font_semibold().truncate().child(self.db.label.clone())),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -489,6 +803,8 @@ impl Workspace {
                         match ev.keystroke.key.as_str() {
                             "down" => this.move_selection(1, cx),
                             "up" => this.move_selection(-1, cx),
+                            "right" if this.filter.read(cx).value().is_empty() => this.set_selected_expanded(true, cx),
+                            "left" if this.filter.read(cx).value().is_empty() => this.set_selected_expanded(false, cx),
                             _ => return,
                         }
                         cx.stop_propagation();
@@ -528,7 +844,7 @@ impl Workspace {
             .flex()
             .items_center()
             .h(px(34.))
-            .bg(theme.tab_bar)
+            .bg(crate::style::tab_bar(theme.is_dark()))
             .border_b_1()
             .border_color(theme.border)
             .overflow_x_scroll()
@@ -551,11 +867,19 @@ impl Workspace {
                     .border_r_1()
                     .border_color(theme.border)
                     .cursor_pointer()
+                    .relative()
                     .when(active, |s| {
-                        s.bg(theme.tab_active)
+                        s.bg(crate::style::active_tab(theme.is_dark()))
                             .text_color(theme.tab_active_foreground)
-                            .border_b_2()
-                            .border_color(theme.primary)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(crate::style::active_tab_line(theme.is_dark())),
+                            )
                     })
                     .when(!active, |s| s.text_color(theme.tab_foreground).hover(|s| s.bg(theme.tab_active.opacity(0.5))))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -655,11 +979,31 @@ fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     needle.chars().all(|n| chars.any(|h| h == n))
 }
 
+/// Shortens long Postgres type names for the narrow sidebar.
+fn short_type(t: &str) -> String {
+    t.replace("timestamp with time zone", "timestamptz")
+        .replace("timestamp without time zone", "timestamp")
+        .replace("character varying", "varchar")
+        .replace("double precision", "float8")
+}
+
 fn short_count(n: i64) -> String {
     match n {
         n if n >= 1_000_000_000 => format!("{:.1}B", n as f64 / 1e9),
         n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
         n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3),
         n => n.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_type;
+
+    #[test]
+    fn short_types() {
+        assert_eq!(short_type("timestamp with time zone"), "timestamptz");
+        assert_eq!(short_type("character varying(255)"), "varchar(255)");
+        assert_eq!(short_type("integer"), "integer");
     }
 }

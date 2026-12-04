@@ -13,7 +13,7 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::{
-    db::{self, SharedDb, quote_ident},
+    db::{self, SharedDb},
     results::ResultsDelegate,
 };
 
@@ -98,7 +98,7 @@ impl TableTab {
     }
 
     pub fn title(&self) -> String {
-        if self.schema == "public" {
+        if self.schema == "public" || self.db.dialect == db::Dialect::Mysql {
             self.name.clone()
         } else {
             format!("{}.{}", self.schema, self.name)
@@ -106,11 +106,8 @@ impl TableTab {
     }
 
     fn sql(&self, offset: usize, cx: &App) -> String {
-        let mut sql = format!(
-            "SELECT * FROM {}.{}",
-            quote_ident(&self.schema),
-            quote_ident(&self.name)
-        );
+        let d = self.db.dialect;
+        let mut sql = format!("SELECT * FROM {}.{}", d.quote(&self.schema), d.quote(&self.name));
         let filter = self.filter.read(cx).value();
         let filter = filter.trim();
         if !filter.is_empty() {
@@ -119,9 +116,9 @@ impl TableTab {
         }
         if let Some((col, sort)) = &self.order {
             let dir = if *sort == ColumnSort::Descending { "DESC" } else { "ASC" };
-            sql.push_str(&format!(" ORDER BY {} {dir}", quote_ident(col)));
+            sql.push_str(&format!(" ORDER BY {} {dir}", d.quote(col)));
         }
-        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", PAGE + 1));
+        sql.push_str(&d.limit_offset(PAGE + 1, offset));
         sql
     }
 

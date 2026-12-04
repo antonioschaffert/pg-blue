@@ -2,7 +2,7 @@
 
 # pg-blue
 
-A fast, keyboard-first Postgres client written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
+A fast, keyboard-first Postgres (and MySQL) client written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
 
 ## Install (macOS)
 
@@ -41,20 +41,64 @@ PGBLUE_URL=postgres://user:pass@localhost:5432/db cargo run --release
 
 | Shortcut | Action |
 | --- | --- |
+| `Cmd+N` | New connection |
+| `Cmd+1`…`Cmd+9` | Switch connection |
+| `Cmd+Shift+W` | Disconnect current connection |
 | `Cmd+T` | New query tab |
 | `Cmd+W` | Close tab |
 | `Cmd+P` / `Cmd+K` | Jump to table |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Cmd+Shift+R` | Reload schema |
 | `Cmd+Enter` | Run statement |
+| `Ctrl+Space` | Show completions |
+| `Tab` / `Enter` | Accept completion |
 
 On Windows/Linux, use `Ctrl` instead of `Cmd`.
 
 ## Notes
 
-- Saved connections, including passwords, are stored in plain JSON at `~/Library/Application Support/pg-blue/connections.json` (file mode 0600). Moving them to the OS keychain is a planned improvement.
+- Saved connections are stored at `~/Library/Application Support/pg-blue/connections.json` (file mode 0600). On macOS, passwords, including a password inside a connection URL, are kept in the Keychain (service `pg-blue`, one item per connection) and never written to that file. Passwords saved by older versions move to the Keychain the first time the app starts. On other platforms the password still lives in the file.
 - TLS is used when the server offers it, without verifying the certificate (like libpq's `sslmode=prefer`).
 - Query results are loaded fully into memory, so add a `LIMIT` to very large ad-hoc queries.
+
+## Multiple connections
+
+Each connection opens as a tab along the top of the window. Click **+ New connection** (or `Cmd+N`) to connect another one; `Cmd+1`…`Cmd+9` switch between them and `Cmd+Shift+W` disconnects the current one. Each connection can have a badge, picked under **Badge** on the connect form: **Auto** guesses from the name (`dev`/`local` → blue DEV, `qa`/`test` → violet QA, `staging` → amber, `prod` → red PROD), or you can force an environment, pick a custom color (labelled with the name's initials) or choose None. The badge shows on the connection tab, in the sidebar and in the window title. `Cmd+Shift+N` still opens a separate window if you want two side by side.
+
+```sh
+pg-blue --connect "Shop dev" --connect "Shop QA"    # both as tabs in one window
+pg-blue --add-connection NAME URL                   # save a connection without opening the UI
+```
+
+## Saved queries
+
+Query tabs are saved automatically, per connection, half a second after you stop typing, and reopen the next time you connect. Closing a query tab removes it. They live in `~/Library/Application Support/pg-blue/queries/`.
+
+## Query suggestions and boilerplate
+
+Right-click a table in the sidebar:
+
+- **Suggest queries**: read queries built from the schema (latest rows, joins along foreign keys, breakdowns, stats, JSON keys) plus INSERT/UPDATE/DELETE templates. Cached per connection and rebuilt automatically when the table changes.
+- **New INSERT / UPDATE / DELETE**: a single template with typed placeholders. INSERT lists the required columns and leaves out the ones with defaults; UPDATE and DELETE target one row by primary key inside `BEGIN;` so you can check `RETURNING *` and then `COMMIT;` or `ROLLBACK;`.
+- **Rebuild suggestions (skip cache)**: throw away the cached list for that table and rebuild it now.
+
+## Databases
+
+PostgreSQL and MySQL (8+, or MariaDB). Pick the type at the top of the connect form, or paste a `mysql://user:password@host:3306/db` URL and the form switches to MySQL. On MySQL, the sidebar's "schemas" are databases; the connected database is the default one. Autocomplete, suggestions and INSERT/UPDATE/DELETE boilerplate use the right dialect: backticks, `START TRANSACTION`, `LAST_INSERT_ID()`, and `->>'$.key'` for JSON. Cancel sends `KILL QUERY` from a second connection.
+
+SQL Server and Salesforce are planned next. Salesforce will be read-only: SOQL queries only, never writes.
+
+## Local dev + QA demo
+
+```sh
+dev/onboard.sh      # Rust, Postgres 17, build (once)
+brew install mysql  # optional: adds a MySQL tab
+dev/envs.sh open    # dev on :5432, QA on :5433, MySQL on :3306, all seeded, one tab each
+```
+
+MySQL is seeded from `dev/mysql-seed.sql`, the same shop data in MySQL syntax. `envs.sh` skips it if MySQL isn't installed.
+
+QA is seeded from `dev/seed.sql` plus `dev/qa-seed.sql`, which puts it one release ahead: a `refunds` table, a `customers.loyalty_tier` column, `warranty`/`badges` JSON keys on products, and 10% higher prices. `dev/envs.sh status`, `reseed` and `down` manage them.
 
 ## Dev database
 
