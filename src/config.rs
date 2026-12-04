@@ -20,15 +20,18 @@ pub enum DbKind {
     #[default]
     Postgres,
     Mysql,
+    /// Read-only: SOQL queries only, never writes.
+    Salesforce,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 2] = [DbKind::Postgres, DbKind::Mysql];
+    pub const ALL: [DbKind; 3] = [DbKind::Postgres, DbKind::Mysql, DbKind::Salesforce];
 
     pub fn label(self) -> &'static str {
         match self {
             DbKind::Postgres => "PostgreSQL",
             DbKind::Mysql => "MySQL",
+            DbKind::Salesforce => "Salesforce",
         }
     }
 
@@ -36,6 +39,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => 5432,
             DbKind::Mysql => 3306,
+            DbKind::Salesforce => 443,
         }
     }
 
@@ -43,6 +47,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => "postgres",
             DbKind::Mysql => "root",
+            DbKind::Salesforce => "",
         }
     }
 
@@ -50,6 +55,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => "postgres://user:password@host:5432/dbname",
             DbKind::Mysql => "mysql://user:password@host:3306/dbname",
+            DbKind::Salesforce => "salesforce://<sf org alias>",
         }
     }
 
@@ -59,6 +65,7 @@ impl DbKind {
         match scheme.as_str() {
             "postgres" | "postgresql" => Some(DbKind::Postgres),
             "mysql" | "mariadb" => Some(DbKind::Mysql),
+            "salesforce" | "sf" => Some(DbKind::Salesforce),
             _ => None,
         }
     }
@@ -247,6 +254,9 @@ pub fn target_summary(cfg: &ConnectionConfig) -> String {
 }
 
 fn target_summary_inner(cfg: &ConnectionConfig) -> String {
+    if cfg.kind == DbKind::Salesforce {
+        return format!("{} (read-only)", crate::db::salesforce::org_label(cfg));
+    }
     if !cfg.url.trim().is_empty() && cfg.kind == DbKind::Mysql {
         if let Ok(o) = mysql_async::Opts::from_url(cfg.url.trim()) {
             return format!(

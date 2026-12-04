@@ -289,7 +289,8 @@ fn add_connection_cli() -> Option<i32> {
         eprintln!("usage: pg-blue --add-connection NAME URL");
         return Some(2);
     };
-    let cfg = ConnectionConfig { name: name.clone(), url: url.clone(), ..Default::default() };
+    let kind = config::DbKind::from_url(url).unwrap_or_default();
+    let cfg = ConnectionConfig { name: name.clone(), url: url.clone(), kind, ..Default::default() };
     match config::add_if_missing(&cfg) {
         Ok(true) => println!("saved connection '{name}'"),
         Ok(false) => println!("connection '{name}' already saved"),
@@ -317,7 +318,8 @@ fn launch_connections() -> Vec<(ConnectionConfig, bool)> {
     if let Ok(url) = std::env::var("PGBLUE_URL") {
         let name = std::env::var("PGBLUE_NAME").unwrap_or_default();
         let save = !name.trim().is_empty();
-        out.push((ConnectionConfig { name, url, ..Default::default() }, save));
+        let kind = config::DbKind::from_url(&url).unwrap_or_default();
+        out.push((ConnectionConfig { name, url, kind, ..Default::default() }, save));
     }
     out
 }

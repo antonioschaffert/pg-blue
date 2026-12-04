@@ -101,6 +101,9 @@ pub struct Workspace {
     _save_task: Option<Task<()>>,
     /// Subscriptions to each query tab's edits, kept alive with the tab.
     _query_subs: Vec<Subscription>,
+    /// Objects being described on demand (Salesforce), so each goes once.
+    describing: HashSet<String>,
+    _describe_tasks: Vec<Task<()>>,
 }
 
 impl Workspace {
@@ -146,6 +149,8 @@ impl Workspace {
             suggestions: Rc::new(RefCell::new(SuggestionCache::open(&label))),
             _save_task: None,
             _query_subs: Vec::new(),
+            describing: HashSet::new(),
+            _describe_tasks: Vec::new(),
         };
         this.reload_schema(cx);
         // Reopen the query tabs saved for this connection, or start a fresh one.
@@ -341,8 +346,59 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Loads the fields of an object the driver listed without describing
+    /// (Salesforce does this for most objects). No-op once columns are known.
+    pub fn ensure_described(&mut self, name: &str, cx: &mut Context<Self>) {
+        let needs = self.schema.borrow().find(None, name).is_some_and(|r| r.columns.is_empty());
+        if !needs || !self.describing.insert(name.to_lowercase()) {
+            return;
+        }
+        let db = self.db.clone();
+        let n = name.to_string();
+        let handle = db::spawn(async move { db.describe(&n).await });
+        self._describe_tasks.push(cx.spawn(async move |this, cx| {
+            let Ok(Some(Ok((rel, extra)))) = handle.await else { return };
+            this.update(cx, |this, cx| {
+                {
+                    let mut schema = this.schema.borrow_mut();
+                    if let Some(slot) = schema
+                        .schemas
+                        .get_mut(&rel.schema)
+                        .and_then(|rs| rs.iter_mut().find(|r| r.name == rel.name))
+                    {
+                        slot.columns = rel.columns;
+                    }
+                    schema.foreign_keys.retain(|f| f.from_table != rel.name);
+                    schema.foreign_keys.extend(extra.foreign_keys);
+                    schema.primary_keys.extend(extra.primary_keys);
+                    schema.sf_parents.extend(extra.sf_parents);
+                    schema.sf_children.extend(extra.sf_children);
+                }
+                this.rebuild_rows(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Describes objects a query mentions (FROM targets and relationship
+    /// paths), so completion has their fields.
+    fn describe_query_objects(&mut self, sql: &str, cx: &mut Context<Self>) {
+        if self.db.dialect != db::Dialect::Soql {
+            return;
+        }
+        let names: Vec<String> = {
+            let schema = self.schema.borrow();
+            crate::completion::soql_objects(sql, &schema)
+        };
+        for n in names {
+            self.ensure_described(&n, cx);
+        }
+    }
+
     /// Shows or hides a relation's columns in the sidebar.
     fn toggle_expanded(&mut self, schema: String, name: String, cx: &mut Context<Self>) {
+        self.ensure_described(&name, cx);
         let key = (schema, name);
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
@@ -380,8 +436,15 @@ impl Workspace {
         }) {
             self.active = ix;
         } else {
+            self.ensure_described(&name, cx);
             let db = self.db.clone();
-            let tab = cx.new(|cx| TableTab::new(db, schema, name, rows, window, cx));
+            let columns = self
+                .schema
+                .borrow()
+                .find(Some(&schema), &name)
+                .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default();
+            let tab = cx.new(|cx| TableTab::new(db, schema, name, rows, columns, window, cx));
             self.tabs.push(Tab::Table(tab));
             self.active = self.tabs.len() - 1;
         }
@@ -389,7 +452,11 @@ impl Workspace {
     }
 
     fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = if self.query_counter == 0 { "select now();\n" } else { "" };
+        let initial = match (self.query_counter, self.db.dialect) {
+            (0, db::Dialect::Soql) => "SELECT Id, Name FROM Account ORDER BY CreatedDate DESC LIMIT 20\n",
+            (0, _) => "select now();\n",
+            _ => "",
+        };
         self.open_query(None, initial.to_string(), window, cx);
     }
 
@@ -406,6 +473,13 @@ impl Workspace {
         let (suggestions, cached) = {
             let schema = self.schema.borrow();
             let Some(rel) = schema.find(Some(schema_name), name) else { return };
+            if rel.columns.is_empty() && self.db.dialect == db::Dialect::Soql {
+                drop(schema);
+                self.ensure_described(name, cx);
+                let header = format!("-- Loading the fields of {name}… right-click \u{2192} Suggest queries again in a moment.\n");
+                self.open_query(Some(format!("{name} · suggestions")), header, window, cx);
+                return;
+            }
             let mut cache = self.suggestions.borrow_mut();
             if regenerate {
                 cache.forget(rel);
@@ -426,6 +500,9 @@ impl Workspace {
 
     /// Opens a tab with one write template (INSERT / UPDATE / DELETE) for a table.
     fn write_template(&mut self, schema_name: &str, name: &str, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.db.dialect.allows_writes() {
+            return;
+        }
         let found = {
             let schema = self.schema.borrow();
             let Some(rel) = schema.find(Some(schema_name), name) else { return };
@@ -449,7 +526,13 @@ impl Workspace {
         let db = self.db.clone();
         let schema = self.schema.clone();
         let tab = cx.new(|cx| QueryTab::new(db, schema, title, initial, window, cx));
-        self._query_subs.push(cx.subscribe(&tab, |this, _, _: &QueryEdited, cx| this.schedule_save(cx)));
+        self._query_subs.push(cx.subscribe(&tab, |this, tab, _: &QueryEdited, cx| {
+            this.schedule_save(cx);
+            let sql = tab.read(cx).sql(cx);
+            this.describe_query_objects(&sql, cx);
+        }));
+        let sql_now = tab.read(cx).sql(cx);
+        self.describe_query_objects(&sql_now, cx);
         let focus = tab.read(cx).editor_focus(cx);
         window.focus(&focus, cx);
         self.tabs.push(Tab::Query(tab));
@@ -533,6 +616,7 @@ impl Workspace {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let writes = self.db.dialect.allows_writes();
         let theme = cx.theme().clone();
         let rows = self.rows.clone();
         let selected = self.selected_row;
@@ -678,6 +762,7 @@ impl Workspace {
                                 })
                                 .context_menu({
                                     let workspace = workspace.clone();
+                                    let writes = writes;
                                     let (rel_schema, name) = (rel_schema.clone(), name.clone());
                                     move |menu: PopupMenu, _window, _cx| {
                                         let (ws1, ws2, ws3) = (workspace.clone(), workspace.clone(), workspace.clone());
@@ -698,9 +783,12 @@ impl Workspace {
                                                     ws1.update(cx, |ws, cx| ws.suggest_queries(&s1, &n1, false, window, cx)).ok();
                                                 }),
                                         )
-                                        .item(write("New INSERT", "Insert"))
-                                        .item(write("New UPDATE", "Update"))
-                                        .item(write("New DELETE", "Delete"))
+                                        // Salesforce is read-only: no write templates.
+                                        .when(writes, |m| {
+                                            m.item(write("New INSERT", "Insert"))
+                                                .item(write("New UPDATE", "Update"))
+                                                .item(write("New DELETE", "Delete"))
+                                        })
                                         .separator()
                                         .item(
                                             PopupMenuItem::new("Rebuild suggestions (skip cache)")

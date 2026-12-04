@@ -24,6 +24,8 @@ pub struct TableTab {
     pub schema: String,
     pub name: String,
     estimated_rows: i64,
+    /// Field names, needed for SOQL (no `SELECT *`).
+    columns: Vec<String>,
     filter: Entity<InputState>,
     table: Entity<TableState<ResultsDelegate>>,
     order: Option<(String, ColumnSort)>,
@@ -41,6 +43,7 @@ impl TableTab {
         schema: String,
         name: String,
         estimated_rows: i64,
+        columns: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -83,6 +86,7 @@ impl TableTab {
             schema,
             name,
             estimated_rows,
+            columns,
             filter,
             table,
             order: None,
@@ -98,7 +102,7 @@ impl TableTab {
     }
 
     pub fn title(&self) -> String {
-        if self.schema == "public" || self.db.dialect == db::Dialect::Mysql {
+        if self.schema == "public" || self.db.dialect != db::Dialect::Postgres {
             self.name.clone()
         } else {
             format!("{}.{}", self.schema, self.name)
@@ -107,7 +111,13 @@ impl TableTab {
 
     fn sql(&self, offset: usize, cx: &App) -> String {
         let d = self.db.dialect;
-        let mut sql = format!("SELECT * FROM {}.{}", d.quote(&self.schema), d.quote(&self.name));
+        let mut sql = if d == db::Dialect::Soql {
+            // SOQL has no SELECT *: list the fields (FIELDS(ALL) caps at 200 rows).
+            let fields = if self.columns.is_empty() { "FIELDS(STANDARD)".to_string() } else { self.columns.join(", ") };
+            format!("SELECT {fields} FROM {}", self.name)
+        } else {
+            format!("SELECT * FROM {}.{}", d.quote(&self.schema), d.quote(&self.name))
+        };
         let filter = self.filter.read(cx).value();
         let filter = filter.trim();
         if !filter.is_empty() {

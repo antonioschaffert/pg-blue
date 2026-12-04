@@ -2,7 +2,7 @@
 
 # pg-blue
 
-A fast, keyboard-first Postgres (and MySQL) client written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
+A fast, keyboard-first client for Postgres, MySQL and Salesforce (read-only SOQL) written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
 
 ## Install (macOS)
 
@@ -86,7 +86,19 @@ Right-click a table in the sidebar:
 
 PostgreSQL and MySQL (8+, or MariaDB). Pick the type at the top of the connect form, or paste a `mysql://user:password@host:3306/db` URL and the form switches to MySQL. On MySQL, the sidebar's "schemas" are databases; the connected database is the default one. Autocomplete, suggestions and INSERT/UPDATE/DELETE boilerplate use the right dialect: backticks, `START TRANSACTION`, `LAST_INSERT_ID()`, and `->>'$.key'` for JSON. Cancel sends `KILL QUERY` from a second connection.
 
-SQL Server and Salesforce are planned next. Salesforce will be read-only: SOQL queries only, never writes.
+### Salesforce (read-only SOQL)
+
+Salesforce connections are **read-only, permanently**. Only SOQL `SELECT` runs; anything else is refused before it leaves the app. The app sends only HTTP GETs, and the INSERT/UPDATE/DELETE menu items are hidden.
+
+- **Sign in** with the Salesforce CLI: `sf org login web --alias my-org`. Then pick **Salesforce** on the connect form and click the org in the list. That stores `salesforce://my-org`. pg-blue asks `sf` for a session each time it connects and refreshes it when it expires. No token is saved.
+- You can also paste an instance (`acme.my.salesforce.com`) and an access token. The token goes to the Keychain.
+- **Sidebar**: every queryable sObject, with record counts. Common and custom objects are described up front; others load their fields when you expand, open or query them.
+- **Autocomplete**: fields of the FROM object, relationship paths (`Account.Owner.Name`), child subqueries (`(SELECT LastName FROM Contacts)`), SOQL functions and date literals (`LAST_N_DAYS:30`).
+- **Results**: parent fields flatten into `Account.Name` columns, and child subqueries show as JSON. Up to 50,000 rows are fetched per query.
+- **Suggest queries** builds SOQL reads only: latest records, counts, per-month counts, picklist breakdowns, related names and child subqueries.
+- To run the opt-in live test: `PGBLUE_SF_ORG=my-org cargo test salesforce_live -- --ignored --nocapture`. It is read-only and checks that a DELETE gets refused.
+
+SQL Server is next.
 
 ## Local dev + QA demo
 

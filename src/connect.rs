@@ -42,8 +42,12 @@ pub struct ConnectView {
     fields: Fields,
     connecting: bool,
     error: Option<SharedString>,
+    /// Orgs the Salesforce CLI is logged into: None = not loaded yet,
+    /// Some(Err) = couldn't run `sf`.
+    sf_orgs: Option<Result<Vec<(String, String)>, String>>,
     _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
+    _orgs_task: Option<Task<()>>,
 }
 
 impl ConnectView {
@@ -99,8 +103,10 @@ impl ConnectView {
             fields,
             connecting: false,
             error: None,
+            sf_orgs: None,
             _subscriptions: subscriptions,
             _task: None,
+            _orgs_task: None,
         };
         if let Some(first) = this.saved.first().cloned() {
             this.fill(&first, window, cx);
@@ -182,11 +188,156 @@ impl ConnectView {
             (&f.url, kind.url_example().to_string()),
             (&f.port, kind.default_port().to_string()),
             (&f.user, kind.default_user().to_string()),
-            (&f.database, if kind == DbKind::Postgres { "postgres".into() } else { "database".into() }),
+            (&f.database, match kind {
+                DbKind::Postgres => "postgres".into(),
+                DbKind::Mysql => "database".into(),
+                DbKind::Salesforce => "sf org alias or username".into(),
+            }),
         ] {
             input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
         }
+        if kind == DbKind::Salesforce {
+            f.host.update(cx, |i, cx| i.set_placeholder("acme.my.salesforce.com".to_string(), window, cx));
+            f.password.update(cx, |i, cx| i.set_placeholder("access token".to_string(), window, cx));
+            if self.sf_orgs.is_none() {
+                self.load_sf_orgs(cx);
+            }
+        } else {
+            f.host.update(cx, |i, cx| i.set_placeholder("localhost".to_string(), window, cx));
+            f.password.update(cx, |i, cx| i.set_placeholder("password".to_string(), window, cx));
+        }
         cx.notify();
+    }
+
+    /// Lists orgs from `sf org list` for the Salesforce org picker.
+    fn load_sf_orgs(&mut self, cx: &mut Context<Self>) {
+        self.sf_orgs = Some(Ok(Vec::new()));
+        let handle = db::spawn(async { db::salesforce::list_cli_orgs().await });
+        self._orgs_task = Some(cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            this.update(cx, |this, cx| {
+                this.sf_orgs = Some(match result {
+                    Ok(Ok(orgs)) => Ok(orgs),
+                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Err(err) => Err(err.to_string()),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Picks a CLI org: fills the URL and a default name.
+    fn pick_sf_org(&mut self, alias: String, window: &mut Window, cx: &mut Context<Self>) {
+        let url = format!("salesforce://{alias}");
+        self.fields.url.update(cx, |i, cx| i.set_value(url, window, cx));
+        if self.fields.name.read(cx).value().trim().is_empty() {
+            let name = format!("Salesforce {alias}");
+            self.fields.name.update(cx, |i, cx| i.set_value(name, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Salesforce part of the form: CLI org picker, or instance + token.
+    fn render_salesforce(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let f = &self.fields;
+        let current = self.fields.url.read(cx).value().to_string();
+        let orgs: AnyElement = match &self.sf_orgs {
+            None => div().into_any_element(),
+            Some(Ok(orgs)) if orgs.is_empty() => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Looking for orgs from the Salesforce CLI (sf org list)…  If none show up, log in with: sf org login web --alias my-org")
+                .into_any_element(),
+            Some(Ok(orgs)) => div()
+                .id("sf-orgs")
+                .flex()
+                .flex_col()
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .children(orgs.iter().enumerate().map(|(i, (alias, user))| {
+                    let selected = current == format!("salesforce://{alias}");
+                    let pick = alias.clone();
+                    div()
+                        .id(("sf-org", i))
+                        .flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(selected, |s| s.bg(crate::style::brand().opacity(0.15)).font_semibold())
+                        .hover(|s| s.bg(crate::style::row_hover(theme.is_dark())))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_sf_org(pick.clone(), window, cx)))
+                        .child(div().child(alias.clone()))
+                        .when(alias != user, |el| {
+                            el.child(div().flex_1().truncate().text_color(theme.muted_foreground).child(user.clone()))
+                        })
+                }))
+                .into_any_element(),
+            Some(Err(err)) => div()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(format!("Couldn't list orgs from the Salesforce CLI: {err}"))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().text_xs().font_medium().child("Org (from the Salesforce CLI)"))
+                            .child(
+                                Button::new("sf-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("Reload sf org list")
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_sf_orgs(cx))),
+                            ),
+                    )
+                    .child(orgs),
+            )
+            .child(field("Connection URL", &f.url))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(div().h(px(1.)).flex_1().bg(theme.border))
+                    .child("or an access token")
+                    .child(div().h(px(1.)).flex_1().bg(theme.border)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(field("Instance", &f.host))
+                    .child(field("Access token", &f.password)),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .bg(crate::style::brand().opacity(0.08))
+                    .child("Read-only: SOQL SELECT queries only. pg-blue never writes to Salesforce."),
+            )
     }
 
     fn render_kind_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -404,27 +555,15 @@ impl ConnectView {
     }
 }
 
-fn field(label: &str, input: &Entity<InputState>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .child(div().text_xs().font_medium().child(label.to_string()))
-        .child(Input::new(input))
-}
-
-impl Render for ConnectView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ConnectView {
+    /// Host/port/user/password/database for SQL databases.
+    fn sql_fields(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let f = &self.fields;
-        let form = div()
+        div()
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(440.))
-            .child(self.render_kind_picker(cx))
-            .child(field("Name (optional)", &f.name))
             .child(field("Connection URL", &f.url))
             .child(
                 div()
@@ -460,6 +599,32 @@ impl Render for ConnectView {
                 )
             })
             .child(field("Database", &f.database))
+    }
+}
+
+fn field(label: &str, input: &Entity<InputState>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .child(div().text_xs().font_medium().child(label.to_string()))
+        .child(Input::new(input))
+}
+
+impl Render for ConnectView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let f = &self.fields;
+        let form = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(440.))
+            .child(self.render_kind_picker(cx))
+            .child(field("Name (optional)", &f.name))
+            .when(self.kind == DbKind::Salesforce, |el| el.child(self.render_salesforce(cx)))
+            .when(self.kind != DbKind::Salesforce, |el| el.child(self.sql_fields(cx)))
             .child(self.render_badge_picker(cx))
             .when_some(self.error.clone(), |el, err| {
                 el.child(
@@ -540,7 +705,7 @@ impl Render for ConnectView {
                                         div()
                                             .text_sm()
                                             .text_color(theme.muted_foreground)
-                                            .child("A fast Postgres client. Connect to get started."),
+                                            .child("Postgres, MySQL and Salesforce (read-only). Connect to get started."),
                                     ),
                             ),
                     )

@@ -191,10 +191,115 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
 }
 
 pub fn suggest(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
+    if schema.dialect == Dialect::Soql {
+        // Salesforce is read-only: SOQL reads only, never write boilerplate.
+        return suggest_soql(rel, schema);
+    }
     let prev = CTX.with(|c| c.replace((schema.dialect, schema.default_schema().to_string())));
     let mut out = suggest_reads(rel, schema);
     out.extend(write_boilerplate(rel, schema));
     CTX.with(|c| *c.borrow_mut() = prev);
+    out
+}
+
+/// Read-only SOQL suggestions for one sObject.
+fn suggest_soql(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
+    let t = &rel.name;
+    let has = |n: &str| rel.columns.iter().any(|c| c.name == n);
+    let mut out = Vec::new();
+    // A readable default field list: Id, Name-like, then up to 8 more simple fields.
+    let mut fields: Vec<String> = Vec::new();
+    for n in ["Id", "Name", "Subject", "CaseNumber", "Title", "Email", "Status", "StageName"] {
+        if has(n) {
+            fields.push(n.into());
+        }
+    }
+    for c in &rel.columns {
+        if fields.len() >= 10 {
+            break;
+        }
+        let simple = !matches!(c.data_type.as_str(), "address" | "location" | "base64" | "textarea" | "reference" | "id");
+        if simple && !fields.contains(&c.name) && !c.name.starts_with("System") && c.name != "IsDeleted" {
+            fields.push(c.name.clone());
+        }
+    }
+    if fields.is_empty() {
+        fields.push("Id".into());
+    }
+    let list = fields.join(", ");
+    let order = if has("CreatedDate") { " ORDER BY CreatedDate DESC" } else { "" };
+    out.push(Suggestion { title: format!("Latest {t} records"), sql: format!("SELECT {list}\nFROM {t}{order}\nLIMIT 50") });
+    out.push(Suggestion { title: format!("Count {t}"), sql: format!("SELECT COUNT() FROM {t}") });
+    if has("CreatedDate") {
+        out.push(Suggestion {
+            title: format!("{t} created in the last 30 days"),
+            sql: format!("SELECT {list}\nFROM {t}\nWHERE CreatedDate = LAST_N_DAYS:30\nORDER BY CreatedDate DESC"),
+        });
+        out.push(Suggestion {
+            title: format!("{t} created per month"),
+            sql: format!(
+                "SELECT CALENDAR_YEAR(CreatedDate) y, CALENDAR_MONTH(CreatedDate) m, COUNT(Id) n\nFROM {t}\nGROUP BY CALENDAR_YEAR(CreatedDate), CALENDAR_MONTH(CreatedDate)\nORDER BY CALENDAR_YEAR(CreatedDate) DESC, CALENDAR_MONTH(CreatedDate) DESC"
+            ),
+        });
+    }
+    if has("OwnerId") {
+        out.push(Suggestion {
+            title: format!("My {t} records"),
+            sql: format!("SELECT {list}\nFROM {t}\nWHERE OwnerId = '<your user Id>'{order}\nLIMIT 50"),
+        });
+    }
+    // Group by picklists (low-cardinality by definition).
+    for c in rel.columns.iter().filter(|c| c.data_type == "picklist").take(3) {
+        out.push(Suggestion {
+            title: format!("{t} by {}", c.name),
+            sql: format!("SELECT {n}, COUNT(Id) total\nFROM {t}\nGROUP BY {n}\nORDER BY COUNT(Id) DESC", n = c.name),
+        });
+    }
+    // Currency/number stats.
+    for c in rel.columns.iter().filter(|c| matches!(c.data_type.as_str(), "currency" | "double" | "int" | "percent")).take(2) {
+        out.push(Suggestion {
+            title: format!("{} stats", c.name),
+            sql: format!("SELECT MIN({n}) min, MAX({n}) max, AVG({n}) avg, SUM({n}) total\nFROM {t}", n = c.name),
+        });
+    }
+    // Parent lookups: pull a field from each related record.
+    let lc = t.to_lowercase();
+    let mut parents: Vec<(&String, &String)> = schema
+        .sf_parents
+        .iter()
+        .filter(|((obj, _), _)| *obj == lc)
+        .map(|(_, (rn, target))| (rn, target))
+        .collect();
+    parents.sort();
+    if !parents.is_empty() {
+        let extra: Vec<String> = parents
+            .iter()
+            .filter(|(rn, _)| !matches!(rn.as_str(), "CreatedBy" | "LastModifiedBy" | "MasterRecord"))
+            .take(3)
+            .map(|(rn, _)| format!("{rn}.Name"))
+            .collect();
+        if !extra.is_empty() {
+            out.push(Suggestion {
+                title: format!("{t} with related names"),
+                sql: format!("SELECT Id, {}{}\nFROM {t}{order}\nLIMIT 50", if has("Name") { "Name, " } else { "" }, extra.join(", ")),
+            });
+        }
+    }
+    // Child subqueries: e.g. Accounts with their Contacts.
+    if let Some(children) = schema.sf_children.get(t) {
+        let common = ["Contacts", "Opportunities", "Cases", "Tasks", "Events", "OpportunityLineItems", "OrderItems"];
+        let mut picks: Vec<&(String, String)> = children.iter().filter(|(rn, _)| common.contains(&rn.as_str())).collect();
+        if picks.is_empty() {
+            picks = children.iter().filter(|(rn, _)| rn.ends_with("__r")).take(2).collect();
+        }
+        for (rn, child) in picks.into_iter().take(3) {
+            out.push(Suggestion {
+                title: format!("{t} with their {rn}"),
+                sql: format!("SELECT Id{}, (SELECT Id FROM {rn} LIMIT 5)\nFROM {t}{order}\nLIMIT 20", if has("Name") { ", Name" } else { "" }),
+            });
+            let _ = child;
+        }
+    }
     out
 }
 
@@ -385,6 +490,7 @@ fn fingerprint(rel: &Relation, schema: &Schema) -> String {
             s.keys.keys().collect::<Vec<_>>().hash(&mut h);
         }
     }
+    schema.sf_children.get(&rel.name).hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
@@ -552,6 +658,39 @@ mod tests {
         assert!(!update.sql.contains("  id ="));
         let delete = got.iter().find(|g| g.title.starts_with("Delete")).unwrap();
         assert!(delete.sql.starts_with("BEGIN;\nDELETE FROM orders\nWHERE id = 0"));
+    }
+
+    #[test]
+    fn soql_suggestions_are_read_only() {
+        let mut s = Schema { dialect: Dialect::Soql, default_schema: "sobjects".into(), ..Default::default() };
+        s.schemas.insert(
+            "sobjects".into(),
+            vec![Relation {
+                schema: "sobjects".into(),
+                name: "Account".into(),
+                kind: crate::db::RelKind::Table,
+                columns: vec![
+                    col("Id", "id"),
+                    col("Name", "string"),
+                    col("Industry", "picklist"),
+                    col("AnnualRevenue", "currency"),
+                    col("OwnerId", "reference"),
+                    col("CreatedDate", "datetime"),
+                ],
+                estimated_rows: 10,
+            }],
+        );
+        s.sf_parents.insert(("account".into(), "owner".into()), ("Owner".into(), "User".into()));
+        s.sf_children.insert("Account".into(), vec![("Contacts".into(), "Contact".into())]);
+        let out = suggest(s.find(None, "Account").unwrap(), &s);
+        assert!(out.len() >= 6, "{out:#?}");
+        for q in &out {
+            assert!(q.sql.starts_with("SELECT"), "{}: {}", q.title, q.sql);
+            assert!(crate::db::salesforce::read_only_statements(&q.sql).is_ok());
+        }
+        assert!(out.iter().any(|q| q.sql.contains("Owner.Name")));
+        assert!(out.iter().any(|q| q.sql.contains("(SELECT Id FROM Contacts LIMIT 5)")));
+        assert!(out.iter().any(|q| q.sql.contains("GROUP BY Industry")));
     }
 
     #[test]

@@ -241,6 +241,9 @@ fn candidates_with(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (us
 }
 
 fn candidates_inner(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (usize, Vec<Candidate>) {
+    if schema.dialect == crate::db::Dialect::Soql {
+        return soql_candidates(sql, offset, schema, auto);
+    }
     // `->` / `->>` key completion uses Postgres JSON syntax.
     let json = if schema.dialect.has_jsonb() { json_context(sql, offset) } else { None };
     if let Some(ctx) = json {
@@ -590,6 +593,300 @@ fn filter(mut items: Vec<Candidate>, typed_lc: &str) -> Vec<Candidate> {
     items
 }
 
+
+// ---------------------------------------------------------------- SOQL
+
+const SOQL_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IN", "NOT IN", "LIKE", "INCLUDES",
+    "EXCLUDES", "GROUP BY", "ORDER BY", "HAVING", "LIMIT", "OFFSET", "ASC", "DESC", "NULLS FIRST",
+    "NULLS LAST", "TRUE", "FALSE", "WITH SECURITY_ENFORCED", "USING SCOPE", "TYPEOF", "WHEN",
+    "THEN", "ELSE", "END", "FIELDS(ALL)", "FIELDS(STANDARD)", "FIELDS(CUSTOM)", "ROLLUP", "CUBE",
+    "FOR VIEW", "FOR REFERENCE", "ALL ROWS",
+];
+
+const SOQL_FUNCTIONS: &[&str] = &[
+    "COUNT", "COUNT_DISTINCT", "SUM", "AVG", "MIN", "MAX", "CALENDAR_YEAR", "CALENDAR_MONTH",
+    "CALENDAR_QUARTER", "DAY_ONLY", "DAY_IN_MONTH", "DAY_IN_WEEK", "WEEK_IN_YEAR", "FISCAL_YEAR",
+    "HOUR_IN_DAY", "toLabel", "FORMAT", "convertCurrency", "GROUPING",
+];
+
+const SOQL_DATE_LITERALS: &[&str] = &[
+    "TODAY", "YESTERDAY", "TOMORROW", "LAST_WEEK", "THIS_WEEK", "NEXT_WEEK", "LAST_MONTH",
+    "THIS_MONTH", "NEXT_MONTH", "LAST_90_DAYS", "NEXT_90_DAYS", "THIS_QUARTER", "LAST_QUARTER",
+    "THIS_YEAR", "LAST_YEAR", "LAST_N_DAYS:", "NEXT_N_DAYS:", "LAST_N_MONTHS:",
+];
+
+/// The innermost `SELECT ... FROM <object>` around `offset`: SOQL subqueries
+/// are parenthesised, so this walks paren depth to find the right FROM.
+/// Returns (object/relationship name after FROM, is a child subquery).
+fn soql_from_at(sql: &str, offset: usize) -> Option<(String, bool)> {
+    let b = sql.as_bytes();
+    // Start of the enclosing paren group (or 0).
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut i = offset.min(b.len());
+    while i > 0 {
+        i -= 1;
+        match b[i] {
+            b')' => depth += 1,
+            b'(' if depth == 0 => {
+                start = i + 1;
+                break;
+            }
+            b'(' => depth -= 1,
+            _ => {}
+        }
+    }
+    // End of that group.
+    let mut depth = 0i32;
+    let mut end = b.len();
+    let mut j = offset.min(b.len());
+    while j < b.len() {
+        match b[j] {
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                end = j;
+                break;
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    // Top-level tokens of the group (skip nested parens).
+    let group = &sql[start..end];
+    let mut flat = String::new();
+    let mut d = 0;
+    for c in group.chars() {
+        match c {
+            '(' => d += 1,
+            ')' => d -= 1,
+            _ if d == 0 => flat.push(c),
+            _ => {}
+        }
+    }
+    let toks = tokens(&flat);
+    let pos = toks.iter().position(|t| t == "from")?;
+    let name = toks.get(pos + 1)?.clone();
+    Some((name, start > 0 && toks.first().is_some_and(|t| t == "select")))
+}
+
+/// The object a FROM name refers to: an sObject, or (inside a subquery) a
+/// child relationship of the outer object, e.g. `Contacts` -> `Contact`.
+fn soql_object<'a>(sql: &str, offset: usize, schema: &'a Schema) -> Option<&'a Relation> {
+    let (name, nested) = soql_from_at(sql, offset)?;
+    if nested {
+        // Find the parent query's object, then map the relationship.
+        let b = sql.as_bytes();
+        let mut depth = 0i32;
+        let mut i = offset.min(b.len());
+        while i > 0 {
+            i -= 1;
+            match b[i] {
+                b')' => depth += 1,
+                b'(' if depth == 0 => break,
+                b'(' => depth -= 1,
+                _ => {}
+            }
+        }
+        if let Some(parent) = soql_object(sql, i, schema).or_else(|| {
+            // Outer FROM comes after the subquery: look from the end.
+            let (outer, _) = soql_from_at(&sql[..i], i)?;
+            schema.find(None, &outer)
+        }) {
+            if let Some(children) = schema.sf_children.get(&parent.name) {
+                if let Some((_, child)) = children.iter().find(|(rn, _)| rn.eq_ignore_ascii_case(&name)) {
+                    return schema.find(None, child);
+                }
+            }
+        }
+    }
+    schema.find(None, &name)
+}
+
+/// Follows a relationship path (`Account.Owner`) from `start` to the target object.
+fn soql_follow<'a>(start: &'a Relation, path: &[&str], schema: &'a Schema) -> Option<&'a Relation> {
+    let mut cur = start;
+    for seg in path {
+        let key = (cur.name.to_lowercase(), seg.to_lowercase());
+        let (_, target) = schema.sf_parents.get(&key)?;
+        cur = schema.find(None, target)?;
+    }
+    Some(cur)
+}
+
+/// Objects a SOQL query touches (FROM objects and relationship-path targets
+/// that are known), for describing on demand.
+pub fn soql_objects(sql: &str, schema: &Schema) -> Vec<String> {
+    let toks = tokens(sql);
+    let sql_lc = sql.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for w in toks.windows(2) {
+        if w[0] == "from" {
+            if let Some(r) = schema.find(None, &w[1]) {
+                out.push(r.name.clone());
+            }
+        }
+    }
+    // Relationship targets one hop out, once the base object is described.
+    let mut extra = Vec::new();
+    for name in &out {
+        if let Some(r) = schema.find(None, name) {
+            let lc = r.name.to_lowercase();
+            for (k, (rn, target)) in &schema.sf_parents {
+                if k.0 == lc && sql_lc.contains(&format!("{}.", rn.to_lowercase())) {
+                    extra.push(target.clone());
+                }
+            }
+            if let Some(children) = schema.sf_children.get(&r.name) {
+                for (rn, child) in children {
+                    if toks.iter().any(|t| *t == rn.to_lowercase()) {
+                        extra.push(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    out.extend(extra);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn soql_candidates(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (usize, Vec<Candidate>) {
+    let before = &sql[..offset];
+    let word_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_ident_char(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let typed = &before[word_start..];
+    let typed_lc = typed.to_lowercase();
+
+    // Relationship path before the word: `Account.Owner.` -> ["Account", "Owner"].
+    let mut path: Vec<&str> = Vec::new();
+    let mut p = word_start;
+    while p > 0 && before.as_bytes()[p - 1] == b'.' {
+        let seg_end = p - 1;
+        let seg_start = before[..seg_end]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !is_ident_char(*c))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if seg_start == seg_end {
+            break;
+        }
+        path.insert(0, &before[seg_start..seg_end]);
+        p = seg_start;
+    }
+
+    let prev_kw = tokens(&before[..p])
+        .into_iter()
+        .rev()
+        .find(|t| t.chars().all(is_ident_char))
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let base = soql_object(sql, offset, schema);
+
+    let field_candidates = |rel: &Relation, out: &mut Vec<Candidate>| {
+        for c in &rel.columns {
+            out.push(Candidate {
+                label: c.name.clone(),
+                insert: c.name.clone(),
+                kind: CompletionItemKind::FIELD,
+                detail: Some(format!("{} · {}", c.data_type, rel.name)),
+                rank: 0,
+            });
+        }
+        // Parent relationships: `Owner.` / `Account.`
+        let lc = rel.name.to_lowercase();
+        for ((obj, _), (rn, target)) in &schema.sf_parents {
+            if *obj == lc {
+                out.push(Candidate {
+                    label: format!("{rn}."),
+                    insert: format!("{rn}."),
+                    kind: CompletionItemKind::REFERENCE,
+                    detail: Some(format!("→ {target}")),
+                    rank: 1,
+                });
+            }
+        }
+    };
+
+    if !path.is_empty() {
+        if let Some(target) = base.and_then(|b| soql_follow(b, &path, schema)) {
+            field_candidates(target, &mut out);
+        }
+        return (word_start, filter(out, &typed_lc));
+    }
+
+    if prev_kw == "from" {
+        let in_subquery = soql_from_at(sql, offset).is_some_and(|(_, nested)| nested)
+            || before[..word_start].rfind('(').is_some_and(|i| !before[i..].contains(')'));
+        if in_subquery {
+            // Child relationships of the outer object.
+            let outer = {
+                let open = before[..word_start].rfind('(').unwrap_or(0);
+                soql_from_at(sql, open).and_then(|(n, _)| schema.find(None, &n))
+            };
+            if let Some(children) = outer.and_then(|o| schema.sf_children.get(&o.name)) {
+                for (rn, child) in children {
+                    out.push(Candidate {
+                        label: rn.clone(),
+                        insert: rn.clone(),
+                        kind: CompletionItemKind::REFERENCE,
+                        detail: Some(format!("child {child}")),
+                        rank: 0,
+                    });
+                }
+            }
+        }
+        let sub_rank = u8::from(!out.is_empty()) * 2;
+        for r in schema.relations() {
+            out.push(Candidate {
+                label: r.name.clone(),
+                insert: r.name.clone(),
+                kind: CompletionItemKind::STRUCT,
+                detail: Some(if r.estimated_rows > 0 { format!("object · {} records", r.estimated_rows) } else { "object".into() }),
+                rank: sub_rank + if r.name.ends_with("__c") || COMMON_FIRST.contains(&r.name.as_str()) { 0 } else { 1 },
+            });
+        }
+        return (word_start, filter(out, &typed_lc));
+    }
+
+    if auto && typed.is_empty() {
+        let prev_char = before[..word_start].trim_end().chars().last();
+        let after_sep = matches!(prev_char, Some(',') | Some('('));
+        if !after_sep && !matches!(prev_kw.as_str(), "select" | "where" | "by" | "and" | "or") {
+            return (word_start, Vec::new());
+        }
+    }
+
+    if let Some(rel) = base {
+        field_candidates(rel, &mut out);
+    }
+    if auto && typed.is_empty() {
+        return (word_start, filter(out, &typed_lc));
+    }
+    for kw in SOQL_KEYWORDS {
+        out.push(Candidate { label: kw.to_string(), insert: match_case(kw, typed), kind: CompletionItemKind::KEYWORD, detail: None, rank: 2 });
+    }
+    for f in SOQL_FUNCTIONS {
+        out.push(Candidate { label: format!("{f}()"), insert: format!("{f}("), kind: CompletionItemKind::FUNCTION, detail: None, rank: 3 });
+    }
+    if matches!(prev_kw.as_str(), "where" | "and" | "or" | "having") || before.trim_end().ends_with(['=', '>', '<']) {
+        for d in SOQL_DATE_LITERALS {
+            out.push(Candidate { label: d.to_string(), insert: d.to_string(), kind: CompletionItemKind::CONSTANT, detail: Some("date literal".into()), rank: 2 });
+        }
+    }
+    (word_start, filter(out, &typed_lc))
+}
+
+/// Standard objects ranked with custom ones when picking a FROM target.
+const COMMON_FIRST: &[&str] = &["Account", "Contact", "Lead", "Opportunity", "Case", "User", "Task", "Event", "Campaign", "Product2", "Order"];
+
 impl CompletionProvider for SqlCompletion {
     fn completions(
         &self,
@@ -806,5 +1103,62 @@ mod tests {
         let (_, c) = candidates("sel", offset, &schema());
         let select = c.iter().find(|c| c.label == "SELECT").unwrap();
         assert_eq!(select.insert, "select");
+    }
+
+    fn soql_schema() -> Schema {
+        let mk = |name: &str, cols: &[(&str, &str)]| Relation {
+            schema: "sobjects".into(),
+            name: name.into(),
+            kind: RelKind::Table,
+            columns: cols.iter().map(|(n, t)| ColumnInfo { name: (*n).into(), data_type: (*t).into(), ..Default::default() }).collect(),
+            estimated_rows: 0,
+        };
+        let mut s = Schema { dialect: crate::db::Dialect::Soql, default_schema: "sobjects".into(), ..Default::default() };
+        s.schemas.insert(
+            "sobjects".into(),
+            vec![
+                mk("Account", &[("Id", "id"), ("Name", "string"), ("OwnerId", "reference")]),
+                mk("Contact", &[("Id", "id"), ("LastName", "string"), ("AccountId", "reference")]),
+                mk("User", &[("Id", "id"), ("Alias", "string")]),
+            ],
+        );
+        s.sf_parents.insert(("contact".into(), "account".into()), ("Account".into(), "Account".into()));
+        s.sf_parents.insert(("account".into(), "owner".into()), ("Owner".into(), "User".into()));
+        s.sf_children.insert("Account".into(), vec![("Contacts".into(), "Contact".into())]);
+        s
+    }
+
+    fn soql_labels(sql: &str) -> Vec<String> {
+        let offset = sql.find('|').unwrap();
+        let sql = sql.replace('|', "");
+        candidates_with(&sql, offset, &soql_schema(), false).1.into_iter().map(|c| c.label).collect()
+    }
+
+    #[test]
+    fn soql_fields_of_from_object() {
+        let l = soql_labels("SELECT Id, La| FROM Contact");
+        assert_eq!(l.first().map(String::as_str), Some("LastName"));
+    }
+
+    #[test]
+    fn soql_relationship_paths() {
+        let l = soql_labels("SELECT Account.| FROM Contact");
+        assert!(l.contains(&"Name".to_string()) && l.contains(&"Owner.".to_string()), "{l:?}");
+        let l = soql_labels("SELECT Account.Owner.Al| FROM Contact");
+        assert_eq!(l, vec!["Alias"]);
+    }
+
+    #[test]
+    fn soql_child_subquery() {
+        let l = soql_labels("SELECT Name, (SELECT La| FROM Contacts) FROM Account");
+        assert_eq!(l.first().map(String::as_str), Some("LastName"), "{l:?}");
+        let l = soql_labels("SELECT Name, (SELECT Id FROM Con|) FROM Account");
+        assert_eq!(l.first().map(String::as_str), Some("Contacts"), "{l:?}");
+    }
+
+    #[test]
+    fn soql_objects_after_from() {
+        let l = soql_labels("SELECT Id FROM Acc|");
+        assert_eq!(l, vec!["Account"]);
     }
 }

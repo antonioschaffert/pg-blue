@@ -9,6 +9,7 @@
 
 mod mysql;
 mod postgres;
+pub mod salesforce;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -42,6 +43,7 @@ where
 enum Driver {
     Postgres(postgres::Postgres),
     Mysql(mysql::Mysql),
+    Salesforce(salesforce::Salesforce),
 }
 
 pub struct Db {
@@ -57,6 +59,8 @@ pub struct Db {
 pub enum Dialect {
     Postgres,
     Mysql,
+    /// Salesforce SOQL: read-only, no quoting, no joins or writes.
+    Soql,
 }
 
 impl Dialect {
@@ -65,11 +69,16 @@ impl Dialect {
         match self {
             Dialect::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
             Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
+            // SOQL has no quoted identifiers; API names are always plain.
+            Dialect::Soql => ident.to_string(),
         }
     }
 
     /// Identifiers that can appear unquoted.
     pub fn is_plain(self, ident: &str) -> bool {
+        if self == Dialect::Soql {
+            return true;
+        }
         !ident.is_empty()
             && !ident.starts_with(|c: char| c.is_ascii_digit())
             && ident.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -82,7 +91,16 @@ impl Dialect {
 
     /// Paging clause appended to a SELECT.
     pub fn limit_offset(self, limit: usize, offset: usize) -> String {
+        if self == Dialect::Soql && offset == 0 {
+            return format!(" LIMIT {limit}");
+        }
         format!(" LIMIT {limit} OFFSET {offset}")
+    }
+
+    /// Whether writes (INSERT/UPDATE/DELETE) are possible at all. Salesforce
+    /// connections are read-only, permanently.
+    pub fn allows_writes(self) -> bool {
+        self != Dialect::Soql
     }
 
     /// Postgres JSON operators (`->`, `->>`) and jsonb functions.
@@ -126,6 +144,10 @@ pub struct Schema {
     pub default_schema: String,
     /// SQL flavour of the connection this schema came from.
     pub dialect: Dialect,
+    /// SOQL parent relationships: (object lc, relationship lc) -> (relationship name, target object).
+    pub sf_parents: HashMap<(String, String), (String, String)>,
+    /// SOQL child relationships per object: (relationship name, child object).
+    pub sf_children: HashMap<String, Vec<(String, String)>>,
 }
 
 impl Default for Dialect {
@@ -185,7 +207,7 @@ impl ColumnInfo {
         matches!(
             base,
             "integer" | "int" | "bigint" | "smallint" | "tinyint" | "mediumint" | "numeric" | "decimal"
-                | "real" | "double" | "float" | "money"
+                | "real" | "double" | "float" | "money" | "currency" | "percent" | "long"
         ) || t.starts_with("double precision")
     }
 
@@ -200,6 +222,7 @@ impl ColumnInfo {
         let t = self.data_type.to_lowercase();
         t == "text" || t.starts_with("character") || t.starts_with("varchar") || t.starts_with("char")
             || t.ends_with("text") || t.starts_with("enum")
+            || matches!(t.as_str(), "string" | "picklist" | "email" | "phone" | "url" | "textarea")
     }
 
 }
@@ -252,10 +275,16 @@ impl Schema {
 }
 
 impl Db {
-    pub async fn connect(cfg: ConnectionConfig) -> Result<Db> {
+    pub async fn connect(mut cfg: ConnectionConfig) -> Result<Db> {
+        // A URL scheme wins over the saved kind (older entries saved
+        // `mysql://` URLs without a kind).
+        if let Some(kind) = DbKind::from_url(&cfg.url) {
+            cfg.kind = kind;
+        }
         let (driver, dialect) = match cfg.kind {
             DbKind::Postgres => (Driver::Postgres(postgres::Postgres::connect(&cfg).await?), Dialect::Postgres),
             DbKind::Mysql => (Driver::Mysql(mysql::Mysql::connect(&cfg).await?), Dialect::Mysql),
+            DbKind::Salesforce => (Driver::Salesforce(salesforce::Salesforce::connect(&cfg).await?), Dialect::Soql),
         };
         Ok(Db { driver, label: cfg.display_name(), env: cfg.env.clone(), dialect })
     }
@@ -264,6 +293,7 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.cancel().await,
             Driver::Mysql(d) => d.cancel().await,
+            Driver::Salesforce(d) => d.cancel().await,
         }
     }
 
@@ -272,6 +302,7 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.run(sql).await,
             Driver::Mysql(d) => d.run(sql).await,
+            Driver::Salesforce(d) => d.run(sql).await,
         }
     }
 
@@ -279,10 +310,12 @@ impl Db {
         let mut schema = match &self.driver {
             Driver::Postgres(d) => d.load_schema().await?,
             Driver::Mysql(d) => d.load_schema().await?,
+            Driver::Salesforce(d) => d.load_schema().await?,
         };
         schema.default_schema = match &self.driver {
             Driver::Postgres(_) => "public".into(),
             Driver::Mysql(d) => d.database().to_string(),
+            Driver::Salesforce(_) => salesforce::SCHEMA.into(),
         };
         schema.dialect = self.dialect;
         Ok(schema)
@@ -293,6 +326,16 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.load_json_shapes(columns).await,
             Driver::Mysql(d) => d.load_json_shapes(columns).await,
+            Driver::Salesforce(d) => d.load_json_shapes(columns).await,
+        }
+    }
+
+    /// Fills in the fields of an object listed but not yet described
+    /// (Salesforce describes most objects on demand). `None` for other drivers.
+    pub async fn describe(&self, name: &str) -> Option<Result<(Relation, Schema)>> {
+        match &self.driver {
+            Driver::Salesforce(d) => Some(d.describe(name).await),
+            _ => None,
         }
     }
 }
