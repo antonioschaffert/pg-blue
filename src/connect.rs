@@ -143,6 +143,37 @@ impl ConnectView {
         }
     }
 
+    /// Asks before removing a saved connection (and its Keychain password).
+    fn confirm_forget(&mut self, c: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let name = c.display_name();
+        let detail = if c.keychain || !c.password.is_empty() {
+            "Its saved password is also deleted from the Keychain. Saved query tabs stay on disk."
+        } else {
+            "Saved query tabs stay on disk and come back if you add it again."
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove the saved connection \u{201c}{name}\u{201d}?"),
+            Some(detail),
+            &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if let Err(err) = config::forget(&c) {
+                    this.error = Some(format!("Could not remove '{name}': {err:#}").into());
+                }
+                this.saved = config::load();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Switches the database type and its placeholder hints.
     fn set_kind(&mut self, kind: DbKind, window: &mut Window, cx: &mut Context<Self>) {
         self.kind = kind;
@@ -364,11 +395,9 @@ impl ConnectView {
                             .ghost()
                             .icon(IconName::Close)
                             .tooltip("Forget")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let _ = config::forget(&c_del);
-                                this.saved = config::load();
-                                cx.notify();
+                                this.confirm_forget(c_del.clone(), window, cx);
                             })),
                     )
             }))

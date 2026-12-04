@@ -104,12 +104,39 @@ impl PgBlue {
         let _subscription = cx.subscribe_in(&ws, window, move |this, _, ev: &WorkspaceEvent, window, cx| match ev {
             WorkspaceEvent::Disconnect => {
                 if let Some(ix) = this.connections.iter().position(|c| c.workspace.entity_id() == id) {
-                    this.close_connection(ix, window, cx);
+                    this.confirm_close(ix, window, cx);
                 }
             }
         });
         self.connections.push(Connection { workspace: ws, _subscription });
         self.activate(Some(self.connections.len() - 1), window, cx);
+    }
+
+    /// Asks before closing a connection tab; closes it on "Close".
+    fn confirm_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.connections.get(ix) else { return };
+        let ws = conn.workspace.clone();
+        let label = ws.read(cx).label().to_string();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Close the connection to \u{201c}{label}\u{201d}?"),
+            Some("Your query tabs are saved and reopen the next time you connect."),
+            &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                // Look the tab up again: others may have closed meanwhile.
+                if let Some(ix) = this.connections.iter().position(|c| c.workspace == ws) {
+                    this.close_connection(ix, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn close_connection(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -148,7 +175,7 @@ impl PgBlue {
 
     fn on_close_connection(&mut self, _: &CloseConnection, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.active {
-            self.close_connection(ix, window, cx);
+            self.confirm_close(ix, window, cx);
         }
     }
 
@@ -218,7 +245,7 @@ impl PgBlue {
                             .tooltip("Disconnect")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close_connection(ix, window, cx);
+                                this.confirm_close(ix, window, cx);
                             })),
                     )
             }))
