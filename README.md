@@ -107,6 +107,18 @@ SQL Server 2012+ and Azure SQL, over TDS (`tiberius`). Use a URL like `mssql://u
 - JSON stored in `nvarchar(max)` columns gets key suggestions through `OPENJSON` and `JSON_VALUE`.
 - Cancel sends the in-band attention signal, so the connection stays usable afterwards.
 
+## Working with results and queries
+
+- **Right-click a result row**: Copy value, Copy row as JSON / TSV, Copy row as INSERT (table tabs), Copy all rows as TSV.
+- **Export** (toolbar, or `Shift+Cmd+E`) saves the results as CSV or JSON.
+- **Format** (`Shift+Cmd+F`) uppercases keywords and puts each clause on its own line. Strings and quoted names are never changed, and SQL with comments is left as written.
+- **History** lists the last 200 statements per connection, with ✓/✗, a summary and how long ago they ran. Click one to load it.
+- **Errors** show the line and column, with a caret under the problem (Postgres).
+- **Production guard**: on a connection badged (or named) prod, a write (INSERT, UPDATE, DELETE, DROP, ALTER, ...) asks for confirmation first.
+- **Star** a table (right-click → Star) to pin it under ★ Starred at the top of the sidebar.
+- **Reconnect**: a dropped Postgres connection reconnects on the next query, for example after a server restart or an idle timeout.
+- **Name safety**: connecting with a name that's already used by a connection pointing somewhere else saves it as "Name (2)" instead of overwriting the old one.
+
 ## Caching and loading
 
 Each connection's last schema is cached on disk at `<config dir>/pg-blue/schemas/`. The sidebar and autocomplete work as soon as you connect, showing "cached 5 min ago · refreshing…", and the live schema replaces it in the background. For Salesforce, fields that were loaded on demand are cached too. The blue logo spinner shows while connecting, while the schema loads, and while a query or table page runs.

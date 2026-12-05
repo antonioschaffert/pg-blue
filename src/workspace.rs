@@ -29,6 +29,8 @@ gpui_kit::actions!(
 );
 
 const CONTEXT: &str = "Workspace";
+/// Sidebar heading for starred relations (not a real schema name).
+const STARRED: &str = "★ Starred";
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -72,7 +74,7 @@ impl Tab {
 #[derive(Clone)]
 enum SidebarRow {
     Schema { name: String, count: usize, collapsed: bool },
-    Relation { schema: String, name: String, kind: RelKind, rows: i64, expanded: bool },
+    Relation { schema: String, name: String, kind: RelKind, rows: i64, expanded: bool, starred: bool },
     /// A column under an expanded relation.
     Column { name: String, data_type: String, pk: bool, fk: Option<String>, not_null: bool },
 }
@@ -108,6 +110,8 @@ pub struct Workspace {
     describing: HashSet<String>,
     _describe_tasks: Vec<Task<()>>,
     _schema_cache_task: Option<Task<()>>,
+    /// Starred (schema, relation) pairs, pinned at the top of the sidebar.
+    favorites: std::collections::BTreeSet<(String, String)>,
 }
 
 impl Workspace {
@@ -157,6 +161,7 @@ impl Workspace {
             describing: HashSet::new(),
             _describe_tasks: Vec::new(),
             _schema_cache_task: None,
+            favorites: crate::favorites::load(&label),
         };
         // Show the last known schema right away; the live one replaces it.
         if let Some((cached, saved_at)) = crate::schema_cache::load(&label) {
@@ -287,10 +292,44 @@ impl Workspace {
         }));
     }
 
+    /// Stars or unstars a relation.
+    fn toggle_favorite(&mut self, schema: String, name: String, cx: &mut Context<Self>) {
+        let key = (schema, name);
+        if !self.favorites.remove(&key) {
+            self.favorites.insert(key);
+        }
+        crate::favorites::save(&self.db.label, &self.favorites);
+        self.rebuild_rows(cx);
+        cx.notify();
+    }
+
     fn rebuild_rows(&mut self, cx: &App) {
         let query = self.filter.read(cx).value().trim().to_lowercase();
         let schema = self.schema.borrow();
         let mut rows = Vec::new();
+        // Starred relations first, under their own heading.
+        let starred: Vec<&crate::db::Relation> = self
+            .favorites
+            .iter()
+            .filter_map(|(s, n)| schema.find(Some(s), n))
+            .filter(|r| query.is_empty() || fuzzy_match(&r.name.to_lowercase(), &query))
+            .collect();
+        if !starred.is_empty() {
+            let collapsed = query.is_empty() && self.collapsed.contains(STARRED);
+            rows.push(SidebarRow::Schema { name: STARRED.into(), count: starred.len(), collapsed });
+            if !collapsed {
+                for r in starred {
+                    rows.push(SidebarRow::Relation {
+                        schema: r.schema.clone(),
+                        name: r.name.clone(),
+                        kind: r.kind,
+                        rows: r.estimated_rows,
+                        expanded: false,
+                        starred: true,
+                    });
+                }
+            }
+        }
         for (name, rels) in &schema.schemas {
             let matching: Vec<_> = rels
                 .iter()
@@ -328,6 +367,7 @@ impl Workspace {
                         kind: r.kind,
                         rows: r.estimated_rows,
                         expanded,
+                        starred: self.favorites.contains(&key),
                     });
                     if expanded {
                         let pk = schema.primary_keys.get(&key);
@@ -767,7 +807,7 @@ impl Workspace {
                                     )
                                     .into_any_element()
                             }
-                            SidebarRow::Relation { name, kind, rows, schema: rel_schema, expanded } => base
+                            SidebarRow::Relation { name, kind, rows, schema: rel_schema, expanded, starred } => base
                                 .pl_1()
                                 .child({
                                     let (s, n) = (rel_schema.clone(), name.clone());
@@ -802,6 +842,9 @@ impl Workspace {
                                     }),
                                 )
                                 .child(div().flex_1().truncate().child(name.clone()))
+                                .when(*starred, |el| {
+                                    el.child(Icon::new(IconName::Star).xsmall().text_color(theme.yellow))
+                                })
                                 .when(*rows > 0, |el| {
                                     el.child(
                                         div()
@@ -813,6 +856,7 @@ impl Workspace {
                                 .context_menu({
                                     let workspace = workspace.clone();
                                     let writes = writes;
+                                    let is_starred = *starred;
                                     let (rel_schema, name) = (rel_schema.clone(), name.clone());
                                     move |menu: PopupMenu, _window, _cx| {
                                         let (ws1, ws2, ws3) = (workspace.clone(), workspace.clone(), workspace.clone());
@@ -848,6 +892,15 @@ impl Workspace {
                                                 }),
                                         )
                                         .separator()
+                                        .item({
+                                            let ws = workspace.clone();
+                                            let (s, n) = (rel_schema.clone(), name.clone());
+                                            PopupMenuItem::new(if is_starred { "Unstar" } else { "Star (pin to top)" })
+                                                .icon(IconName::Star)
+                                                .on_click(move |_, _, cx| {
+                                                    ws.update(cx, |ws, cx| ws.toggle_favorite(s.clone(), n.clone(), cx)).ok();
+                                                })
+                                        })
                                         .item(
                                             PopupMenuItem::new("Open table")
                                                 .icon(IconName::LayoutDashboard)

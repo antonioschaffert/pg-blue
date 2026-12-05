@@ -11,6 +11,8 @@ use gpui_kit::*;
 use crate::db::ResultSet;
 
 pub type SortHandler = Rc<dyn Fn(String, ColumnSort, &mut App)>;
+/// Called with a status message after a row-menu action (e.g. "Copied row as JSON").
+pub type StatusHandler = Rc<dyn Fn(String, &mut App)>;
 pub type LoadMoreHandler = Rc<dyn Fn(&mut App)>;
 
 pub struct ResultsDelegate {
@@ -21,6 +23,10 @@ pub struct ResultsDelegate {
     pub loading_more: bool,
     pub on_sort: Option<SortHandler>,
     pub on_load_more: Option<LoadMoreHandler>,
+    pub on_status: Option<StatusHandler>,
+    /// Table name for "Copy as INSERT" (None for ad-hoc queries).
+    pub insert_target: Option<String>,
+    pub dialect: crate::db::Dialect,
 }
 
 const MAX_CELL_CHARS: usize = 300;
@@ -35,8 +41,12 @@ impl ResultsDelegate {
             loading_more: false,
             on_sort: None,
             on_load_more: None,
+            on_status: None,
+            insert_target: None,
+            dialect: crate::db::Dialect::Postgres,
         }
     }
+
 
     pub fn set_result(&mut self, set: ResultSet) {
         self.widths = estimate_widths(&set);
@@ -50,6 +60,111 @@ impl ResultsDelegate {
     pub fn value(&self, row: usize, col: usize) -> Option<&str> {
         self.set.rows.get(row)?.get(col)?.as_deref()
     }
+}
+
+/// What "Copy …" in the row menu produces.
+#[derive(Clone, Copy)]
+pub enum CopyKind {
+    Value,
+    Json,
+    Tsv,
+    Insert,
+    AllTsv,
+}
+
+impl CopyKind {
+    fn message(self) -> &'static str {
+        match self {
+            CopyKind::Value => "Copied value",
+            CopyKind::Json => "Copied row as JSON",
+            CopyKind::Tsv => "Copied row as TSV",
+            CopyKind::Insert => "Copied row as INSERT",
+            CopyKind::AllTsv => "Copied all rows as TSV",
+        }
+    }
+}
+
+impl ResultsDelegate {
+    /// Text for a row-menu copy action.
+    pub fn copy_text(&self, row: usize, col: Option<usize>, kind: CopyKind) -> Option<String> {
+        let r = self.set.rows.get(row)?;
+        Some(match kind {
+            CopyKind::Value => r.get(col?)?.clone().unwrap_or_else(|| "NULL".into()),
+            CopyKind::Json => row_json(&self.set.columns, r).to_string(),
+            CopyKind::Tsv => tsv_line(r),
+            CopyKind::Insert => {
+                let d = self.dialect;
+                let table = self.insert_target.as_deref()?;
+                let cols = self.set.columns.iter().map(|c| d.ident(c)).collect::<Vec<_>>().join(", ");
+                let vals = r
+                    .iter()
+                    .map(|v| match v {
+                        None => "NULL".to_string(),
+                        Some(v) if !v.is_empty() && v.parse::<f64>().is_ok() && !v.starts_with('0') || v == "0" => v.clone(),
+                        Some(v) => format!("'{}'", v.replace('\'', "''")),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT INTO {table} ({cols}) VALUES ({vals});")
+            }
+            CopyKind::AllTsv => export_tsv(&self.set),
+        })
+    }
+}
+
+fn tsv_field(v: &Option<String>) -> String {
+    match v {
+        None => String::new(),
+        Some(v) => v.replace(['\t', '\n', '\r'], " "),
+    }
+}
+
+fn tsv_line(r: &[Option<String>]) -> String {
+    r.iter().map(tsv_field).collect::<Vec<_>>().join("\t")
+}
+
+/// One row as a JSON object; numbers and booleans stay as text unless they
+/// parse cleanly, NULL becomes null.
+pub fn row_json(columns: &[String], r: &[Option<String>]) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (c, v) in columns.iter().zip(r) {
+        m.insert(
+            c.clone(),
+            match v {
+                None => serde_json::Value::Null,
+                Some(v) => serde_json::Value::String(v.clone()),
+            },
+        );
+    }
+    serde_json::Value::Object(m)
+}
+
+pub fn export_tsv(set: &ResultSet) -> String {
+    let mut out = set.columns.join("\t");
+    for r in &set.rows {
+        out.push('\n');
+        out.push_str(&tsv_line(r));
+    }
+    out
+}
+
+/// RFC 4180 CSV: fields with commas, quotes or newlines are quoted.
+pub fn export_csv(set: &ResultSet) -> String {
+    fn field(v: &str) -> String {
+        if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
+    }
+    let mut out = set.columns.iter().map(|c| field(c)).collect::<Vec<_>>().join(",");
+    for r in &set.rows {
+        out.push_str("\r\n");
+        out.push_str(&r.iter().map(|v| v.as_deref().map(field).unwrap_or_default()).collect::<Vec<_>>().join(","));
+    }
+    out.push_str("\r\n");
+    out
+}
+
+pub fn export_json(set: &ResultSet) -> String {
+    let rows: Vec<serde_json::Value> = set.rows.iter().map(|r| row_json(&set.columns, r)).collect();
+    serde_json::to_string_pretty(&rows).unwrap_or_default()
 }
 
 fn estimate_widths(set: &ResultSet) -> Vec<Pixels> {
@@ -112,6 +227,46 @@ impl TableDelegate for ResultsDelegate {
             s => Some((name.clone(), s)),
         };
         cx.defer(move |cx| handler(name, sort, cx));
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: gpui_kit::component::menu::PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let entity = cx.entity().downgrade();
+        let selected_col = cx.entity().read(cx).selected_col();
+        let action = move |label: &'static str, kind: CopyKind| {
+            let entity = entity.clone();
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                let Some(t) = entity.upgrade() else { return };
+                let (text, handler) = {
+                    let d = t.read(cx).delegate();
+                    (d.copy_text(row_ix, selected_col, kind), d.on_status.clone())
+                };
+                if let Some(text) = text {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if let Some(h) = handler {
+                        h(kind.message().into(), cx);
+                    }
+                }
+            })
+        };
+        let mut menu = menu;
+        if selected_col.is_some() {
+            menu = menu.item(action("Copy value", CopyKind::Value));
+        }
+        menu = menu
+            .item(action("Copy row as JSON", CopyKind::Json))
+            .item(action("Copy row as TSV", CopyKind::Tsv));
+        if self.insert_target.is_some() && self.dialect.allows_writes() {
+            menu = menu.item(action("Copy row as INSERT", CopyKind::Insert));
+        }
+        menu.separator()
+            .item(action("Copy all rows as TSV (with header)", CopyKind::AllTsv))
     }
 
     fn render_td(
@@ -179,5 +334,39 @@ impl TableDelegate for ResultsDelegate {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child("No rows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyKind, ResultsDelegate, export_csv, export_json};
+    use crate::db::ResultSet;
+
+    fn set() -> ResultSet {
+        ResultSet {
+            columns: vec!["id".into(), "note".into()],
+            rows: vec![vec![Some("1".into()), Some("a, \"b\"\nc".into())], vec![Some("2".into()), None]],
+        }
+    }
+
+    #[test]
+    fn csv_quotes_and_nulls() {
+        assert_eq!(export_csv(&set()), "id,note\r\n1,\"a, \"\"b\"\"\nc\"\r\n2,\r\n");
+    }
+
+    #[test]
+    fn json_rows() {
+        let v: serde_json::Value = serde_json::from_str(&export_json(&set())).unwrap();
+        assert_eq!(v[1]["note"], serde_json::Value::Null);
+        assert_eq!(v[0]["id"], "1");
+    }
+
+    #[test]
+    fn insert_copy() {
+        let mut d = ResultsDelegate::new();
+        d.set = set();
+        d.insert_target = Some("orders".into());
+        assert_eq!(d.copy_text(1, None, CopyKind::Insert).unwrap(), "INSERT INTO orders (id, note) VALUES (2, NULL);");
+        assert_eq!(d.copy_text(0, Some(0), CopyKind::Value).unwrap(), "1");
     }
 }

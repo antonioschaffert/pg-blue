@@ -7,6 +7,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState, Enter, IndentInline, InputEvent},
+    menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel, v_resizable},
     table::{DataTable, TableEvent, TableState},
 };
@@ -17,8 +18,18 @@ use crate::{
     completion::{QueryRelation, SharedSchema, SqlCompletion, query_relations, quoted_ident, word_at},
     db::{self, SharedDb},
     results::ResultsDelegate,
-    table_tab::format_error,
 };
+
+gpui_kit::actions!(query_tab, [FormatSql, ExportCsv]);
+
+const CONTEXT: &str = "QueryTab";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(key!("shift-f"), FormatSql, Some(CONTEXT)),
+        KeyBinding::new(key!("shift-e"), ExportCsv, Some(CONTEXT)),
+    ]);
+}
 
 /// Emitted when the SQL text changes, so the workspace can autosave it.
 pub struct QueryEdited;
@@ -39,6 +50,8 @@ pub struct QueryTab {
     status: SharedString,
     error: Option<SharedString>,
     last_sql: Option<String>,
+    /// Recent statements for this connection (newest first), shared with the history menu.
+    history: Vec<crate::history::Entry>,
     _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
 }
@@ -102,9 +115,23 @@ impl QueryTab {
             status: "Cmd+Enter runs the statement under the cursor (or the selection)".into(),
             error: None,
             last_sql: None,
+            history: Vec::new(),
             _subscriptions: subscriptions,
             _task: None,
         };
+        this.history = crate::history::load(&this.db.label);
+        let weak = cx.entity().downgrade();
+        this.table.update(cx, |t, _| {
+            let d = t.delegate_mut();
+            d.dialect = this.db.dialect;
+            d.on_status = Some(Rc::new(move |msg, cx: &mut App| {
+                weak.update(cx, |this, cx| {
+                    this.status = msg.into();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        });
         this.refresh_query_tables(cx);
         this
     }
@@ -256,7 +283,7 @@ impl QueryTab {
         self.editor.focus_handle(cx)
     }
 
-    pub fn run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
         }
@@ -272,7 +299,80 @@ impl QueryTab {
         if sql.trim().is_empty() {
             return;
         }
+        // Production guard: confirm writes on connections badged (or named) prod.
+        if crate::style::is_production(&self.db.env, &self.db.label) && crate::history::is_write(&sql) {
+            let preview: String = sql.trim().lines().take(6).collect::<Vec<_>>().join("\n");
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &format!("Run this write on production ({})?", self.db.label),
+                Some(&preview),
+                &[PromptButton::ok("Run on production"), PromptButton::cancel("Cancel")],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    this.update(cx, |this, cx| this.execute(sql, cx)).ok();
+                }
+            })
+            .detach();
+            return;
+        }
         self.execute(sql, cx);
+    }
+
+    /// Formats the selection, or the whole editor, with `format_sql`.
+    fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selection) = {
+            let e = self.editor.read(cx);
+            (e.value().to_string(), e.selected_text().to_string())
+        };
+        let formatted = if selection.trim().is_empty() {
+            crate::format_sql::format(&text)
+        } else {
+            text.replacen(&selection, &crate::format_sql::format(&selection), 1)
+        };
+        if formatted != text {
+            self.editor.update(cx, |e, cx| e.set_value(formatted, window, cx));
+            cx.emit(QueryEdited);
+            self.status = "Formatted".into();
+        } else {
+            self.status = "Already formatted (SQL with comments is left as written)".into();
+        }
+        cx.notify();
+    }
+
+    /// Puts a statement from history into the editor (replacing the text) and runs it.
+    pub fn load_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+        cx.emit(QueryEdited);
+        cx.notify();
+    }
+
+    /// Exports the current result to a CSV or JSON file chosen in a save dialog.
+    fn export(&mut self, json: bool, cx: &mut Context<Self>) {
+        let set = self.table.read(cx).delegate().set.clone();
+        if set.columns.is_empty() {
+            self.status = "Nothing to export: run a query first".into();
+            cx.notify();
+            return;
+        }
+        let name = format!("{}.{}", self.title.replace(['/', ':', ' '], "_"), if json { "json" } else { "csv" });
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from("."));
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let body = if json { crate::results::export_json(&set) } else { crate::results::export_csv(&set) };
+            let msg = match std::fs::write(&path, body) {
+                Ok(()) => format!("Exported {} rows to {}", set.rows.len(), path.display()),
+                Err(err) => format!("Export failed: {err}"),
+            };
+            this.update(cx, |this, cx| {
+                this.status = msg.into();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn execute(&mut self, sql: String, cx: &mut Context<Self>) {
@@ -288,8 +388,16 @@ impl QueryTab {
             let result = handle.await;
             this.update(cx, |this, cx| {
                 this.running = false;
+                let label = this.db.label.clone();
+                let sql = this.last_sql.clone().unwrap_or_default();
                 match result {
                     Ok(Ok(outcome)) => {
+                        this.history = crate::history::record(
+                            &label,
+                            &sql,
+                            true,
+                            &format!("{} · {} ms", outcome.summary, outcome.elapsed.as_millis()),
+                        );
                         let ms = outcome.elapsed.as_millis();
                         let has_result = outcome.result.is_some();
                         this.table.update(cx, |t, cx| {
@@ -306,7 +414,9 @@ impl QueryTab {
                         .into();
                     }
                     Ok(Err(err)) => {
-                        this.error = Some(format_error(&err).into());
+                        let msg = crate::table_tab::format_error_in(&err, &sql);
+                        this.history = crate::history::record(&label, &sql, false, &msg);
+                        this.error = Some(msg.into());
                         this.status = "Query failed".into();
                     }
                     Err(err) => {
@@ -449,11 +559,77 @@ impl Render for QueryTab {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             })
+            .child({
+                let this = cx.entity().downgrade();
+                let entries = self.history.clone();
+                let label = self.db.label.clone();
+                Button::new("history")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Inbox)
+                    .label(format!("History ({})", entries.len()))
+                    .tooltip("Recent statements on this connection")
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu.scrollable(true).max_h(px(420.));
+                        if entries.is_empty() {
+                            return menu.item(PopupMenuItem::new("Statements you run show up here").disabled(true));
+                        }
+                        for e in entries.iter().take(40) {
+                            let one_line: String = e.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let short: String = one_line.chars().take(70).collect();
+                            let short = if one_line.chars().count() > 70 { format!("{short}…") } else { short };
+                            let mark = if e.ok { "✓" } else { "✗" };
+                            let (this, sql) = (this.clone(), e.sql.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{mark} {short}   ·  {}", crate::schema_cache::age(e.at)))
+                                    .on_click(move |_, window, cx| {
+                                        this.update(cx, |q, cx| q.load_sql(sql.clone(), window, cx)).ok();
+                                    }),
+                            );
+                        }
+                        let (this, label) = (this.clone(), label.clone());
+                        menu.separator().item(PopupMenuItem::new("Clear history").on_click(move |_, _, cx| {
+                            crate::history::clear(&label);
+                            this.update(cx, |q, cx| {
+                                q.history.clear();
+                                cx.notify();
+                            })
+                            .ok();
+                        }))
+                    })
+            })
+            .child(
+                Button::new("format")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ALargeSmall)
+                    .label("Format")
+                    .tooltip("Format SQL (Shift+Cmd+F)")
+                    .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
+            )
+            .child({
+                let this = cx.entity().downgrade();
+                Button::new("export")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ArrowDown)
+                    .label("Export")
+                    .tooltip("Save the results as CSV or JSON")
+                    .dropdown_menu(move |menu, _, _| {
+                        let (a, b) = (this.clone(), this.clone());
+                        menu.item(PopupMenuItem::new("Export as CSV…  ⇧⌘E").on_click(move |_, _, cx| {
+                            a.update(cx, |q, cx| q.export(false, cx)).ok();
+                        }))
+                        .item(PopupMenuItem::new("Export as JSON…").on_click(move |_, _, cx| {
+                            b.update(cx, |q, cx| q.export(true, cx)).ok();
+                        }))
+                    })
+            })
             .child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Suggestions appear as you type · Ctrl+Space to show them · Tab to accept"),
+                    .child("Ctrl+Space suggestions · Tab accepts · right-click a row to copy"),
             );
 
         let results = div()
@@ -506,6 +682,9 @@ impl Render for QueryTab {
             .size_full()
             .flex()
             .flex_col()
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
+            .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export(false, cx)))
             .child(toolbar)
             .child(
                 div().flex_1().min_h_0().child(

@@ -173,6 +173,17 @@ pub const CUSTOM_COLORS: &[(&str, u32)] = &[("Teal", 0x14b8a6), ("Pink", 0xec489
 /// Resolves a connection's `env` setting into a badge.
 /// `""`/`"auto"` guess from the name; `"none"` hides it; `"dev"|"qa"|...` force
 /// an environment; `"#rrggbb"` is a custom color labelled with the name's initials.
+/// Whether a connection is production (badge "prod", or a name that reads as
+/// prod under Auto). Writes there ask for confirmation first.
+pub fn is_production(env: &str, name: &str) -> bool {
+    match env.trim().to_lowercase().as_str() {
+        "prod" => true,
+        "" | "auto" => Env::from_name(name) == Some(Env::Prod),
+        hex if hex.starts_with('#') => Env::from_name(name) == Some(Env::Prod),
+        _ => false,
+    }
+}
+
 pub fn badge_for(env: &str, name: &str) -> Option<Badge> {
     let from_env = |e: Env| Badge { label: e.label().into(), color: e.color() };
     match env.trim().to_lowercase().as_str() {

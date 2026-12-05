@@ -16,6 +16,9 @@ mod completion;
 mod config;
 mod connect;
 mod db;
+mod favorites;
+mod format_sql;
+mod history;
 mod json_shape;
 mod query_tab;
 mod results;
@@ -416,6 +419,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             workspace::init(cx);
+            query_tab::init(cx);
 
             cx.bind_keys([
                 KeyBinding::new(key!("q"), Quit, None),

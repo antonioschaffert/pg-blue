@@ -61,6 +61,22 @@ impl TableTab {
             delegate.on_load_more = Some(Rc::new(move |cx: &mut App| {
                 w.update(cx, |this, cx| this.load_more(cx)).ok();
             }));
+            let w = weak.clone();
+            delegate.on_status = Some(Rc::new(move |msg, cx: &mut App| {
+                w.update(cx, |this, cx| {
+                    this.status = msg.into();
+                    cx.notify();
+                })
+                .ok();
+            }));
+            delegate.dialect = db.dialect;
+            delegate.insert_target = Some(if db.dialect == db::Dialect::Postgres && schema == "public"
+                || db.dialect == db::Dialect::Mysql
+            {
+                db.dialect.ident(&name)
+            } else {
+                format!("{}.{}", db.dialect.ident(&schema), db.dialect.ident(&name))
+            });
             TableState::new(delegate, window, cx).cell_selectable(true)
         });
 
@@ -213,6 +229,48 @@ impl TableTab {
             })
             .ok();
         }));
+    }
+}
+
+/// Like `format_error`, plus "at line N, col M" and the offending line with a
+/// caret when Postgres reports a position inside `sql`.
+pub fn format_error_in(err: &anyhow::Error, sql: &str) -> String {
+    let base = format_error(err);
+    let pos = err
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|e| e.as_db_error())
+        .and_then(|e| match e.position() {
+            Some(tokio_postgres::error::ErrorPosition::Original(p)) => Some(*p as usize),
+            _ => None,
+        });
+    match pos.and_then(|p| locate(sql, p)) {
+        Some((line, col, text)) => {
+            let caret = format!("{}^", " ".repeat(col.saturating_sub(1)));
+            format!("{base}\nat line {line}, col {col}:\n  {text}\n  {caret}")
+        }
+        None => base,
+    }
+}
+
+/// 1-based (line, column, line text) for a 1-based character position.
+fn locate(sql: &str, pos: usize) -> Option<(usize, usize, String)> {
+    let mut seen = 0;
+    for (i, line) in sql.split('\n').enumerate() {
+        let len = line.chars().count() + 1;
+        if pos <= seen + len {
+            return Some((i + 1, pos - seen, line.to_string()));
+        }
+        seen += len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn locate_positions() {
+        assert_eq!(super::locate("select 1\nfrom nope", 15), Some((2, 6, "from nope".into())));
+        assert_eq!(super::locate("select x", 8), Some((1, 8, "select x".into())));
     }
 }
 

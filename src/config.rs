@@ -230,6 +230,29 @@ pub fn save(connections: &[ConnectionConfig]) -> Result<()> {
     Ok(())
 }
 
+/// Whether two configs point at the same place (ignoring name, badge, password).
+pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+    a.kind == b.kind
+        && secrets::split_url_password(a.url.trim()).0 == secrets::split_url_password(b.url.trim()).0
+        && a.host.trim() == b.host.trim()
+        && a.port.trim() == b.port.trim()
+        && a.user.trim() == b.user.trim()
+        && a.database.trim() == b.database.trim()
+}
+
+/// A name for `cfg` that doesn't collide with a saved connection pointing
+/// somewhere else: "Shop QA" becomes "Shop QA (2)". Editing the same target
+/// keeps its name.
+pub fn unique_name(cfg: &ConnectionConfig) -> String {
+    let all = load();
+    let base = cfg.display_name();
+    let taken = |n: &str| all.iter().any(|c| c.display_name() == n && !same_target(c, cfg));
+    if !taken(&base) {
+        return base;
+    }
+    (2..).map(|i| format!("{base} ({i})")).find(|n| !taken(n)).unwrap()
+}
+
 /// Saves `cfg`, replacing an entry with the same display name.
 pub fn remember(cfg: &ConnectionConfig) -> Result<()> {
     let mut all = load();
@@ -328,6 +351,15 @@ mod tests {
     /// Saving keeps the password out of the JSON and load() restores it.
     /// Uses the real Keychain on macOS, so it's opt-in:
     /// `cargo test keychain_round_trip -- --ignored`
+    #[test]
+    fn same_target_ignores_name_and_password() {
+        let a = ConnectionConfig { name: "Shop QA".into(), url: "postgres://u:pw@h:5433/shop".into(), ..Default::default() };
+        let b = ConnectionConfig { name: "Other".into(), url: "postgres://u@h:5433/shop".into(), env: "qa".into(), ..Default::default() };
+        assert!(same_target(&a, &b));
+        let sf = ConnectionConfig { name: "Shop QA".into(), url: "salesforce://dev04".into(), kind: DbKind::Salesforce, ..Default::default() };
+        assert!(!same_target(&a, &sf));
+    }
+
     #[test]
     #[ignore]
     fn keychain_round_trip() {

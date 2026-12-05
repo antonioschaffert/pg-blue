@@ -471,7 +471,15 @@ impl ConnectView {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.current(cx);
+        let mut cfg = self.current(cx);
+        // Never overwrite a saved connection that points somewhere else just
+        // because the Name field still shows its name.
+        if !cfg.name.trim().is_empty() {
+            let unique = config::unique_name(&cfg);
+            if unique != cfg.display_name() {
+                cfg.name = unique;
+            }
+        }
         self.connect_with(cfg, true, cx);
     }
 

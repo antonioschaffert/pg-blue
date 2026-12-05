@@ -24,8 +24,10 @@ fn tls() -> Result<postgres_native_tls::MakeTlsConnector> {
 }
 
 pub struct Postgres {
-    client: Client,
-    cancel: CancelToken,
+    /// Swapped for a fresh connection if the server drops this one
+    /// (restart, idle timeout, network change).
+    inner: tokio::sync::RwLock<(Client, CancelToken)>,
+    config: Config,
 }
 
 impl Postgres {
@@ -47,6 +49,12 @@ impl Postgres {
         };
         pg.application_name("pg-blue");
         pg.connect_timeout(Duration::from_secs(10));
+        pg.keepalives(true);
+        let pair = Self::open(&pg).await?;
+        Ok(Postgres { inner: tokio::sync::RwLock::new(pair), config: pg })
+    }
+
+    async fn open(pg: &Config) -> Result<(Client, CancelToken)> {
         let (client, connection) = pg.connect(tls()?).await?;
         spawn(async move {
             if let Err(err) = connection.await {
@@ -54,11 +62,28 @@ impl Postgres {
             }
         });
         let cancel = client.cancel_token();
-        Ok(Postgres { client, cancel })
+        Ok((client, cancel))
+    }
+
+    /// The live client, reconnecting first if the old one was closed.
+    async fn client(&self) -> Result<tokio::sync::RwLockReadGuard<'_, (Client, CancelToken)>> {
+        {
+            let g = self.inner.read().await;
+            if !g.0.is_closed() {
+                return Ok(g);
+            }
+        }
+        let mut w = self.inner.write().await;
+        if w.0.is_closed() {
+            *w = Self::open(&self.config).await.context("the connection was lost and reconnecting failed")?;
+        }
+        drop(w);
+        Ok(self.inner.read().await)
     }
 
     pub async fn cancel(&self) -> Result<()> {
-        self.cancel.cancel_query(tls()?).await?;
+        let token = self.inner.read().await.1.clone();
+        token.cancel_query(tls()?).await?;
         Ok(())
     }
 
@@ -66,7 +91,7 @@ impl Postgres {
     /// type comes back as text and multiple statements are allowed.
     pub async fn run(&self, sql: &str) -> Result<QueryOutcome> {
         let started = Instant::now();
-        let messages = self.client.simple_query(sql).await?;
+        let messages = self.client().await?.0.simple_query(sql).await?;
         let elapsed = started.elapsed();
 
         let mut result: Option<ResultSet> = None;
@@ -156,11 +181,13 @@ impl Postgres {
             JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE i.indisprimary AND n.nspname NOT IN ('pg_catalog', 'information_schema')";
 
+        let guard = self.client().await?;
+        let client = &guard.0;
         let (rels, cols, fks, pks) = tokio::try_join!(
-            self.client.query(RELATIONS, &[]),
-            self.client.query(COLUMNS, &[]),
-            self.client.query(FOREIGN_KEYS, &[]),
-            self.client.query(PRIMARY_KEYS, &[])
+            client.query(RELATIONS, &[]),
+            client.query(COLUMNS, &[]),
+            client.query(FOREIGN_KEYS, &[]),
+            client.query(PRIMARY_KEYS, &[])
         )?;
 
         let mut columns: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
@@ -230,7 +257,8 @@ impl Postgres {
                 quote_ident(&rel),
                 SAMPLE_ROWS * 5,
             );
-            let Ok(rows) = self.client.query(sql.as_str(), &[]).await else {
+            let Ok(guard) = self.client().await else { break };
+            let Ok(rows) = guard.0.query(sql.as_str(), &[]).await else {
                 continue;
             };
             let mut shape = JsonShape::default();
@@ -248,3 +276,24 @@ impl Postgres {
     }
 }
 
+#[cfg(test)]
+mod live {
+    use crate::config::ConnectionConfig;
+    use crate::db::Db;
+
+    /// `PGBLUE_LIVE_PG=postgres://you@localhost:5432/shop cargo test pg_reconnect -- --ignored`
+    #[test]
+    #[ignore]
+    fn pg_reconnect() {
+        let url = std::env::var("PGBLUE_LIVE_PG").expect("PGBLUE_LIVE_PG");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = Db::connect(ConnectionConfig { url, ..Default::default() }).await.unwrap();
+            // Kill our own backend from the server side, like a restart or idle timeout.
+            let _ = db.run("SELECT pg_terminate_backend(pg_backend_pid())").await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let out = db.run("SELECT 42 AS answer").await.expect("reconnects after the backend is killed");
+            assert_eq!(out.result.unwrap().rows[0][0].as_deref(), Some("42"));
+        });
+    }
+}
