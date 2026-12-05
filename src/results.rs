@@ -7,6 +7,7 @@ use gpui_kit::component::{
     table::{Column, ColumnSort, TableDelegate, TableState},
 };
 use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::db::ResultSet;
 
@@ -14,6 +15,17 @@ pub type SortHandler = Rc<dyn Fn(String, ColumnSort, &mut App)>;
 /// Called with a status message after a row-menu action (e.g. "Copied row as JSON").
 pub type StatusHandler = Rc<dyn Fn(String, &mut App)>;
 pub type LoadMoreHandler = Rc<dyn Fn(&mut App)>;
+
+/// Row-menu edit actions handled by an editable table tab.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RowAction {
+    EditCell,
+    SetNull,
+    DeleteRow,
+    Revert,
+    AddRow,
+}
+pub type RowActionHandler = Rc<dyn Fn(RowAction, usize, Option<usize>, &mut App)>;
 
 pub struct ResultsDelegate {
     pub set: ResultSet,
@@ -27,6 +39,9 @@ pub struct ResultsDelegate {
     /// Table name for "Copy as INSERT" (None for ad-hoc queries).
     pub insert_target: Option<String>,
     pub dialect: crate::db::Dialect,
+    /// Staged edits shown in the grid (editable table tabs only).
+    pub edits: crate::grid_edit::Edits,
+    pub on_row_action: Option<RowActionHandler>,
 }
 
 const MAX_CELL_CHARS: usize = 300;
@@ -44,6 +59,8 @@ impl ResultsDelegate {
             on_status: None,
             insert_target: None,
             dialect: crate::db::Dialect::Postgres,
+            edits: Default::default(),
+            on_row_action: None,
         }
     }
 
@@ -57,7 +74,11 @@ impl ResultsDelegate {
         self.set.rows.extend(rows);
     }
 
+    /// The value shown in the grid: a staged edit if there is one.
     pub fn value(&self, row: usize, col: usize) -> Option<&str> {
+        if let Some(v) = self.edits.cells.get(&(row, col)) {
+            return v.as_deref();
+        }
         self.set.rows.get(row)?.get(col)?.as_deref()
     }
 }
@@ -256,6 +277,22 @@ impl TableDelegate for ResultsDelegate {
             })
         };
         let mut menu = menu;
+        let selected_col = selected_col.or_else(|| cx.entity().read(cx).selected_cell().map(|(_, c)| c));
+        if let Some(handler) = self.on_row_action.clone() {
+            let item = |label: &'static str, act: RowAction| {
+                let h = handler.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| h(act, row_ix, selected_col, cx))
+            };
+            if selected_col.is_some() {
+                menu = menu.item(item("Edit cell…", RowAction::EditCell)).item(item("Set cell to NULL", RowAction::SetNull));
+            }
+            let deleted = self.edits.deleted.contains(&row_ix);
+            menu = menu
+                .item(item(if deleted { "Undo delete" } else { "Delete row" }, if deleted { RowAction::Revert } else { RowAction::DeleteRow }))
+                .item(item("Revert row changes", RowAction::Revert))
+                .item(item("Add a new row", RowAction::AddRow))
+                .separator();
+        }
         if selected_col.is_some() {
             menu = menu.item(action("Copy value", CopyKind::Value));
         }
@@ -277,7 +314,11 @@ impl TableDelegate for ResultsDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        match self.value(row_ix, col_ix) {
+        let edited = self.edits.cells.contains_key(&(row_ix, col_ix));
+        let deleted = self.edits.deleted.contains(&row_ix);
+        let inserted = self.edits.inserted.contains(&row_ix);
+        let cell = match self.value(row_ix, col_ix) {
+            None if inserted && !edited => div().text_color(theme.muted_foreground.opacity(0.6)).italic().child("default"),
             None => div()
                 .text_color(theme.muted_foreground.opacity(0.7))
                 .italic()
@@ -293,6 +334,28 @@ impl TableDelegate for ResultsDelegate {
                 }
                 div().truncate().child(text)
             }
+        };
+        // Staged changes: edited cells amber, new rows green, deleted rows struck out.
+        let tint = if deleted {
+            Some(theme.danger)
+        } else if edited {
+            Some(gpui_kit::hsla(38. / 360., 0.92, 0.5, 1.))
+        } else if inserted {
+            Some(theme.success)
+        } else {
+            None
+        };
+        match tint {
+            Some(c) => div()
+                .size_full()
+                .mx(px(-6.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .bg(c.opacity(0.16))
+                .when(deleted, |d| d.line_through().opacity(0.6))
+                .child(cell),
+            None => div().size_full().flex().items_center().child(cell),
         }
     }
 

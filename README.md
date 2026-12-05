@@ -119,6 +119,49 @@ SQL Server 2012+ and Azure SQL, over TDS (`tiberius`). Use a URL like `mssql://u
 - **Reconnect**: a dropped Postgres connection reconnects on the next query, for example after a server restart or an idle timeout.
 - **Name safety**: connecting with a name that's already used by a connection pointing somewhere else saves it as "Name (2)" instead of overwriting the old one.
 
+## Editing rows in the grid
+
+Table tabs on tables with a primary key are editable (not on read-only or Salesforce connections).
+
+- **Edit a cell**: double-click it, type the new value, then press Enter or **Set**. **NULL** sets it to NULL.
+- **Right-click a row** to edit, set NULL, delete the row, revert its changes, or add a row. The **+** button also adds a row.
+- **Changes are staged, not saved right away.** Edited cells turn amber, new rows green, and deleted rows are struck out. A bar shows how many changes are pending, with three buttons:
+  - **Save changes** shows the SQL, asks first, and runs it all in one transaction. If anything fails, nothing is saved.
+  - **Copy SQL** copies that SQL instead of running it.
+  - **Discard** drops the pending changes.
+- Every UPDATE and DELETE targets one row by its primary key.
+
+## Destructive statement guard
+
+Before running a statement, pg-blue checks it on every connection. It asks first, with the reason, when it finds any of these:
+- `DROP`
+- `TRUNCATE`
+- `DELETE` or `UPDATE` with no `WHERE`, or with an always-true one (`WHERE 1=1`)
+- `ALTER … DROP` and renames
+- `VACUUM FULL`, `REINDEX` and `CLUSTER`, which lock tables
+- `REVOKE`
+
+Text inside string literals and comments doesn't count. On production connections, writes also get the production prompt.
+
+## DBA tab (PostgreSQL)
+
+The gear button in the sidebar opens a DBA tab with these sections:
+
+| Section | What it shows | Actions |
+|---|---|---|
+| Overview | Version, uptime, primary or standby, sizes, connections used out of the maximum, active and waiting queries, cache hit ratio, key settings, extensions | — |
+| Databases | Owner, size, encoding, connections, transaction ID (XID) age (wraparound risk), cache hit ratio | — |
+| Roles & users | Login and superuser attributes, memberships, password expiry, sessions | — |
+| Sessions | Every session | Cancel query; Terminate session; End idle-in-transaction sessions |
+| Locks | Relation locks and waiting locks, with who blocks whom | Terminate session |
+| Tables & maintenance | Size, live and dead rows, last vacuum and analyze, XID age | `VACUUM`, `VACUUM ANALYZE`, `ANALYZE`, `VACUUM FREEZE`, `VACUUM FULL`, `REINDEX CONCURRENTLY`; whole-database `VACUUM ANALYZE` |
+| Indexes | Size, scans, validity, definition | `REINDEX CONCURRENTLY` |
+| Extensions | Installed and available versions | Update extension |
+| Settings | Settings changed from their defaults, plus key ones | Reload configuration |
+| Replication | Replicas, lag, slots | — |
+
+Every action shows its SQL and asks before running. The ones that lock or kill are red. Their output, such as `VACUUM VERBOSE` messages, appears below the grid. On read-only connections, actions are turned off.
+
 ## PostgreSQL extras
 
 - **Visual EXPLAIN** (Cmd+E, or Opt+Cmd+E for ANALYZE) shows the plan as a tree.

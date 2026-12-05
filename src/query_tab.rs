@@ -310,6 +310,30 @@ impl QueryTab {
         if sql.trim().is_empty() {
             return;
         }
+        // Destructive guard (any connection): DROP, TRUNCATE, UPDATE/DELETE
+        // without WHERE, ALTER … DROP, VACUUM FULL…
+        if let Some(why) = crate::history::destructive(&sql) {
+            let prod = crate::style::is_production(&self.db.env, &self.db.label);
+            let preview: String = sql.trim().lines().take(6).collect::<Vec<_>>().join("\n");
+            let answer = window.prompt(
+                PromptLevel::Critical,
+                &if prod {
+                    format!("Destructive statement on PRODUCTION ({})", self.db.label)
+                } else {
+                    format!("Destructive statement on {}", self.db.label)
+                },
+                Some(&format!("{why}\n\n{preview}")),
+                &[PromptButton::ok("Run it"), PromptButton::cancel("Cancel")],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    this.update(cx, |this, cx| this.execute(sql, cx)).ok();
+                }
+            })
+            .detach();
+            return;
+        }
         // Production guard: confirm writes on connections badged (or named) prod.
         if crate::style::is_production(&self.db.env, &self.db.label) && crate::history::is_write(&sql) {
             let preview: String = sql.trim().lines().take(6).collect::<Vec<_>>().join("\n");

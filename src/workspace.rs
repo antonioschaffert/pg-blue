@@ -60,6 +60,7 @@ impl EventEmitter<WorkspaceEvent> for Workspace {}
 enum Tab {
     Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
+    Dba(Entity<crate::dba_tab::DbaTab>),
 }
 
 impl Tab {
@@ -67,6 +68,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.read(cx).title(),
             Tab::Query(q) => q.read(cx).title.clone(),
+            Tab::Dba(d) => d.read(cx).title(),
         }
     }
 }
@@ -213,7 +215,7 @@ impl Workspace {
                     let q = q.read(cx);
                     Some(SavedQuery { title: q.title.clone(), sql: q.sql(cx) })
                 }
-                Tab::Table(_) => None,
+                Tab::Table(_) | Tab::Dba(_) => None,
             })
             .collect();
         if let Err(err) = saved_queries::save(&self.db.label, tabs) {
@@ -531,14 +533,29 @@ impl Workspace {
         } else {
             self.ensure_described(&name, cx);
             let db = self.db.clone();
-            let columns = self
-                .schema
-                .borrow()
-                .find(Some(&schema), &name)
-                .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
-                .unwrap_or_default();
-            let tab = cx.new(|cx| TableTab::new(db, schema, name, rows, columns, window, cx));
+            let (columns, info, keys) = {
+                let sch = self.schema.borrow();
+                let rel = sch.find(Some(&schema), &name);
+                let info: Vec<db::ColumnInfo> = rel.map(|r| r.columns.clone()).unwrap_or_default();
+                let keys = sch.primary_keys.get(&(schema.clone(), name.clone())).cloned().unwrap_or_default();
+                // Only tables are edited (not views).
+                let keys = if rel.is_some_and(|r| r.kind == db::RelKind::Table) { keys } else { Vec::new() };
+                (info.iter().map(|c| c.name.clone()).collect(), info, keys)
+            };
+            let tab = cx.new(|cx| TableTab::new(db, schema, name, rows, columns, info, keys, window, cx));
             self.tabs.push(Tab::Table(tab));
+            self.active = self.tabs.len() - 1;
+        }
+        cx.notify();
+    }
+
+    fn open_dba(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| matches!(t, Tab::Dba(_))) {
+            self.active = ix;
+        } else {
+            let db = self.db.clone();
+            let tab = cx.new(|cx| crate::dba_tab::DbaTab::new(db, window, cx));
+            self.tabs.push(Tab::Dba(tab));
             self.active = self.tabs.len() - 1;
         }
         cx.notify();
@@ -1013,6 +1030,14 @@ impl Workspace {
                     )
                     .when(self.db.dialect == db::Dialect::Postgres, |el| {
                         el.child(
+                            Button::new("pg-dba")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .tooltip("DBA: version, roles, sessions, locks, VACUUM / ANALYZE / REINDEX")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_dba(window, cx))),
+                        )
+                        .child(
                             Button::new("pg-health")
                                 .xsmall()
                                 .ghost()
@@ -1111,6 +1136,7 @@ impl Workspace {
                 let icon = match tab {
                     Tab::Table(_) => IconName::LayoutDashboard,
                     Tab::Query(_) => IconName::SquareTerminal,
+                    Tab::Dba(_) => IconName::Settings,
                 };
                 div()
                     .id(("tab", ix))
@@ -1182,6 +1208,7 @@ impl Render for Workspace {
         let content: AnyElement = match self.tabs.get(self.active) {
             Some(Tab::Table(t)) => t.clone().into_any_element(),
             Some(Tab::Query(q)) => q.clone().into_any_element(),
+            Some(Tab::Dba(d)) => d.clone().into_any_element(),
             None => div()
                 .size_full()
                 .flex()
