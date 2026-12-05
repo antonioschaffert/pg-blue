@@ -191,6 +191,7 @@ impl ConnectView {
             (&f.database, match kind {
                 DbKind::Postgres => "postgres".into(),
                 DbKind::Mysql => "database".into(),
+                DbKind::Mssql => "master".into(),
                 DbKind::Salesforce => "sf org alias or username".into(),
             }),
         ] {
@@ -657,9 +658,7 @@ impl Render for ConnectView {
                     .cursor_pointer()
                     .when(self.connecting, |s| s.opacity(0.7))
                     .on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
-                    .when(self.connecting, |el| {
-                        el.child(Icon::new(IconName::LoaderCircle).xsmall().text_color(gpui_kit::white()))
-                    })
+                    .when(self.connecting, |el| el.child(crate::style::logo_spinner("connect-spinner", 22.)))
                     .child(if self.connecting { "Connecting…" } else { "Connect" }),
             );
         let dark = theme.is_dark();
@@ -705,7 +704,7 @@ impl Render for ConnectView {
                                         div()
                                             .text_sm()
                                             .text_color(theme.muted_foreground)
-                                            .child("Postgres, MySQL and Salesforce (read-only). Connect to get started."),
+                                            .child("Postgres, MySQL, SQL Server and Salesforce (read-only). Connect to get started."),
                                     ),
                             ),
                     )

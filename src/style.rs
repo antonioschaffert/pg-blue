@@ -236,3 +236,47 @@ pub fn logo() -> std::sync::Arc<gpui_kit::Image> {
     });
     LOGO.clone()
 }
+
+/// The pg-blue loading spinner: the logo turning inside a spinning blue
+/// arc. `size` is the outer diameter in pixels.
+pub fn logo_spinner(id: impl Into<gpui_kit::ElementId>, size: f32) -> gpui_kit::AnyElement {
+    use gpui_kit::{
+        Animation, AnimationExt as _, IntoElement as _, ParentElement as _, Styled as _, Transformation, div, img,
+        percentage, px,
+    };
+    use std::time::Duration;
+    let id: gpui_kit::ElementId = id.into();
+    let ring = px(size);
+    let inner = px(size * 0.68);
+    div()
+        .relative()
+        .size(ring)
+        .flex()
+        .items_center()
+        .justify_center()
+        // Blue arc: a ring whose top/right borders are brand blue, rotating.
+        .child(
+            gpui_kit::component::Icon::new(gpui_kit::component::IconName::LoaderCircle)
+                .size(ring)
+                .text_color(brand())
+                .absolute()
+                .top_0()
+                .left_0()
+                .with_animation(
+                    (id.clone(), "ring"),
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |icon, t| icon.transform(Transformation::rotate(percentage(t))),
+                ),
+        )
+        .child(
+            img(logo())
+                .size(inner)
+                .rounded_full()
+                .with_animation(
+                    (id, "logo"),
+                    Animation::new(Duration::from_millis(2400)).repeat(),
+                    |logo, t| logo.opacity(0.75 + 0.25 * (t * std::f32::consts::TAU).cos().abs()),
+                ),
+        )
+        .into_any_element()
+}

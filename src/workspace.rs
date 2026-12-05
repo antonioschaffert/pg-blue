@@ -82,6 +82,9 @@ pub struct Workspace {
     schema: SharedSchema,
     schema_loading: bool,
     schema_error: Option<SharedString>,
+    /// When the shown schema came from the on-disk cache: its age, until the
+    /// live schema replaces it.
+    schema_cached_at: Option<u64>,
     filter: Entity<InputState>,
     collapsed: HashSet<String>,
     /// Relations expanded to show their columns, as (schema, name).
@@ -104,6 +107,7 @@ pub struct Workspace {
     /// Objects being described on demand (Salesforce), so each goes once.
     describing: HashSet<String>,
     _describe_tasks: Vec<Task<()>>,
+    _schema_cache_task: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -133,6 +137,7 @@ impl Workspace {
             schema: Rc::new(RefCell::new(Schema::default())),
             schema_loading: false,
             schema_error: None,
+            schema_cached_at: None,
             filter,
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
@@ -151,7 +156,17 @@ impl Workspace {
             _query_subs: Vec::new(),
             describing: HashSet::new(),
             _describe_tasks: Vec::new(),
+            _schema_cache_task: None,
         };
+        // Show the last known schema right away; the live one replaces it.
+        if let Some((cached, saved_at)) = crate::schema_cache::load(&label) {
+            if cached.dialect == this.db.dialect {
+                this.collapse_if_many(&cached);
+                *this.schema.borrow_mut() = cached;
+                this.schema_cached_at = Some(saved_at);
+                this.rebuild_rows(cx);
+            }
+        }
         this.reload_schema(cx);
         // Reopen the query tabs saved for this connection, or start a fresh one.
         let saved = saved_queries::load(&label);
@@ -215,6 +230,14 @@ impl Workspace {
         }));
     }
 
+    /// Collapse everything but the default schema when there are many.
+    fn collapse_if_many(&mut self, schema: &Schema) {
+        if self.schema.borrow().schemas.is_empty() && schema.schemas.len() > 3 {
+            let default = schema.default_schema().to_string();
+            self.collapsed = schema.schemas.keys().filter(|s| **s != default).cloned().collect();
+        }
+    }
+
     fn reload_schema(&mut self, cx: &mut Context<Self>) {
         self.schema_loading = true;
         self.schema_error = None;
@@ -226,19 +249,32 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.schema_loading = false;
                 match result {
-                    Ok(Ok(schema)) => {
-                        // Collapse everything but `public` on first load when
-                        // there are many schemas.
-                        if this.schema.borrow().schemas.is_empty() && schema.schemas.len() > 3 {
-                            this.collapsed = schema
-                                .schemas
-                                .keys()
-                                .filter(|s| *s != "public")
-                                .cloned()
-                                .collect();
+                    Ok(Ok(mut schema)) => {
+                        this.collapse_if_many(&schema);
+                        // Keep fields already described on demand (Salesforce)
+                        // when the fresh listing doesn't include them.
+                        {
+                            let old = this.schema.borrow();
+                            for rels in schema.schemas.values_mut() {
+                                for r in rels.iter_mut().filter(|r| r.columns.is_empty()) {
+                                    if let Some(o) = old.find(Some(&r.schema), &r.name) {
+                                        r.columns = o.columns.clone();
+                                    }
+                                }
+                            }
+                            for (k, v) in &old.sf_parents {
+                                schema.sf_parents.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                            for (k, v) in &old.sf_children {
+                                schema.sf_children.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
                         }
+                        crate::schema_cache::save(&this.db.label, &schema);
+                        this.schema_cached_at = None;
                         let json_columns = schema.json_columns();
+                        let json = std::mem::take(&mut this.schema.borrow_mut().json);
                         *this.schema.borrow_mut() = schema;
+                        this.schema.borrow_mut().json = json;
                         this.load_json_shapes(json_columns, cx);
                     }
                     Ok(Err(err)) => this.schema_error = Some(format_error(&err).into()),
@@ -374,8 +410,22 @@ impl Workspace {
                     schema.sf_parents.extend(extra.sf_parents);
                     schema.sf_children.extend(extra.sf_children);
                 }
+                this.schedule_schema_cache(cx);
                 this.rebuild_rows(cx);
                 cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Saves the schema cache shortly after on-demand describes settle.
+    fn schedule_schema_cache(&mut self, cx: &mut Context<Self>) {
+        self._schema_cache_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            this.update(cx, |this, _| {
+                if !this.schema_loading {
+                    crate::schema_cache::save(&this.db.label, &this.schema.borrow());
+                }
             })
             .ok();
         }));
@@ -863,7 +913,15 @@ impl Workspace {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{n_tables} relations · {n_schemas} schemas")),
+                                    .child(match (self.schema_loading, self.schema_cached_at) {
+                                        (true, Some(at)) => format!(
+                                            "{n_tables} relations · cached {} · refreshing…",
+                                            crate::schema_cache::age(at)
+                                        ),
+                                        (true, None) if n_tables == 0 => "Loading schema…".to_string(),
+                                        (true, None) => format!("{n_tables} relations · refreshing…"),
+                                        _ => format!("{n_tables} relations · {n_schemas} schemas"),
+                                    }),
                             ),
                     )
                     .child(
@@ -907,7 +965,20 @@ impl Workspace {
             .when_some(self.schema_error.clone(), |el, err| {
                 el.child(div().px_3().py_2().text_xs().text_color(theme.danger).child(err))
             })
-            .child(list)
+            .when(self.schema_loading && self.rows.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(crate::style::logo_spinner("schema-spinner", 56.))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Loading schema…")),
+                )
+            })
+            .when(!(self.schema_loading && self.rows.is_empty()), |el| el.child(list))
             .child(
                 div()
                     .p_2()

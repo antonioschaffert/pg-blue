@@ -20,6 +20,7 @@ mod json_shape;
 mod query_tab;
 mod results;
 mod saved_queries;
+mod schema_cache;
 mod secrets;
 mod style;
 mod suggest;
@@ -352,8 +353,61 @@ fn open_app_window(auto_connect: Vec<(ConnectionConfig, bool)>, offset: f32, cx:
     .expect("failed to open window");
 }
 
+/// `pg-blue --exec-sql URL FILE` runs a SQL file against URL, splitting on
+/// lines that are just `GO` (the SQL Server batch separator), and exits.
+/// Used by dev/envs.sh to seed SQL Server, which ships no client tools here.
+fn exec_sql_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some("--exec-sql") {
+        return None;
+    }
+    let (Some(url), Some(file)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: pg-blue --exec-sql URL FILE");
+        return Some(2);
+    };
+    let sql = match std::fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("could not read {file}: {err}");
+            return Some(1);
+        }
+    };
+    let kind = config::DbKind::from_url(url).unwrap_or_default();
+    let cfg = ConnectionConfig { url: url.clone(), kind, ..Default::default() };
+    let result = db::spawn(async move {
+        let db = db::Db::connect(cfg).await?;
+        let mut batch = String::new();
+        for line in sql.lines().chain(std::iter::once("GO")) {
+            if line.trim().eq_ignore_ascii_case("go") {
+                if !batch.trim().is_empty() {
+                    db.run(&batch).await?;
+                }
+                batch.clear();
+            } else {
+                batch.push_str(line);
+                batch.push('\n');
+            }
+        }
+        anyhow::Ok(())
+    });
+    match futures::executor::block_on(result) {
+        Ok(Ok(())) => Some(0),
+        Ok(Err(err)) => {
+            eprintln!("{err:#}");
+            Some(1)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
     if let Some(code) = add_connection_cli() {
+        std::process::exit(code);
+    }
+    if let Some(code) = exec_sql_cli() {
         std::process::exit(code);
     }
     let launch = launch_connections();

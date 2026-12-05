@@ -6,8 +6,11 @@
 #                               dev/seed.sql plus dev/qa-seed.sql (one release ahead)
 #   mysql  localhost:3306/shop  Homebrew MySQL, seeded from dev/mysql-seed.sql
 #                               (only if MySQL is installed: brew install mysql)
+#   mssql  localhost:1433/shop  SQL Server engine (Azure SQL Edge in Docker),
+#                               seeded from dev/mssql-seed.sql
+#                               (only if Docker works: brew install colima docker)
 #
-# Saved in pg-blue as "Shop dev", "Shop QA" and "Shop MySQL".
+# Saved in pg-blue as "Shop dev", "Shop QA", "Shop MySQL" and "Shop SQL Server".
 #
 # Usage:
 #   dev/envs.sh up        # create/start both, seed, save connections (default)
@@ -28,6 +31,13 @@ DEV_NAME="Shop dev"
 QA_NAME="Shop QA"
 MYSQL_NAME="Shop MySQL"
 MYSQL_PORT=3306
+MSSQL_NAME="Shop SQL Server"
+MSSQL_PORT=1433
+MSSQL_CONTAINER=pgblue-mssql
+# Local demo only: the container is bound to localhost.
+MSSQL_PASSWORD='PgBlue!Dev2026'
+MSSQL_URL="mssql://sa:PgBlue%21Dev2026@127.0.0.1:$MSSQL_PORT/$DB"
+have_docker() { command -v docker >/dev/null 2>&1; }
 APP="$ROOT/target/release/pg-blue"
 # Prefer the packaged app (has the Dock icon) when it has been built.
 BUNDLE="$ROOT/dist/pg-blue.app"
@@ -99,6 +109,47 @@ ensure_mysql() {
   fi
 }
 
+ensure_mssql() {
+  have_docker || return 0
+  step "sql server (localhost:$MSSQL_PORT, Azure SQL Edge in Docker)"
+  if ! docker info >/dev/null 2>&1; then
+    if command -v colima >/dev/null 2>&1; then
+      colima start --cpu 4 --memory 6 --vm-type vz >/dev/null 2>&1 || true
+    fi
+    docker info >/dev/null 2>&1 || { echo "    Docker isn't running; skipping SQL Server" >&2; return 0; }
+  fi
+  if ! docker ps -a --format '{{.Names}}' | grep -qx "$MSSQL_CONTAINER"; then
+    # Azure SQL Edge is the SQL Server engine built for ARM; it runs natively
+    # on Apple Silicon (the full SQL Server image doesn't run under emulation).
+    docker run -d --name "$MSSQL_CONTAINER" --cap-add SYS_PTRACE -e ACCEPT_EULA=1 \
+      -e "MSSQL_SA_PASSWORD=$MSSQL_PASSWORD" -p "127.0.0.1:$MSSQL_PORT:1433" \
+      mcr.microsoft.com/azure-sql-edge:latest >/dev/null
+  else
+    docker start "$MSSQL_CONTAINER" >/dev/null
+  fi
+  for _ in $(seq 1 60); do
+    docker logs "$MSSQL_CONTAINER" 2>&1 | grep -q "ready for client connections" && break
+    sleep 2
+  done
+  local master="mssql://sa:PgBlue%21Dev2026@127.0.0.1:$MSSQL_PORT/master"
+  local tmp; tmp=$(mktemp)
+  echo "IF DB_ID('$DB') IS NULL SELECT 0 ELSE SELECT 1;" > "$tmp"
+  local fresh=0
+  if [[ ${RESEED:-0} == 1 ]]; then
+    printf "IF DB_ID('%s') IS NOT NULL BEGIN ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE %s; END\n" "$DB" "$DB" "$DB" > "$tmp"
+    "$APP" --exec-sql "$master" "$tmp" >/dev/null 2>&1 || true
+  fi
+  echo "IF DB_ID('$DB') IS NULL CREATE DATABASE $DB;" > "$tmp"
+  "$APP" --exec-sql "$master" "$tmp" >/dev/null
+  echo "IF OBJECT_ID('dbo.orders') IS NULL THROW 50000, 'empty', 1;" > "$tmp"
+  if ! "$APP" --exec-sql "$MSSQL_URL" "$tmp" >/dev/null 2>&1; then
+    "$APP" --exec-sql "$MSSQL_URL" "$ROOT/dev/mssql-seed.sql"
+    fresh=1
+  fi
+  rm -f "$tmp"
+  if [[ $fresh == 1 ]]; then ok "created and seeded '$DB'"; else ok "database '$DB' ready"; fi
+}
+
 save_connections() {
   step "pg-blue connections"
   [[ -x "$APP" ]] || { echo "build pg-blue first: dev/onboard.sh" >&2; exit 1; }
@@ -107,11 +158,15 @@ save_connections() {
   if have_mysql; then
     "$APP" --add-connection "$MYSQL_NAME" "mysql://root@127.0.0.1:$MYSQL_PORT/$DB" | sed 's/^/    /'
   fi
+  if have_docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$MSSQL_CONTAINER"; then
+    "$APP" --add-connection "$MSSQL_NAME" "$MSSQL_URL" | sed 's/^/    /'
+  fi
 }
 
 launch() {
   local args=(--connect "$DEV_NAME" --connect "$QA_NAME")
   have_mysql && args+=(--connect "$MYSQL_NAME")
+  have_docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$MSSQL_CONTAINER" && args+=(--connect "$MSSQL_NAME")
   if [[ -d "$BUNDLE" ]]; then
     open "$BUNDLE" --args "${args[@]}"
   else
@@ -137,6 +192,13 @@ status() {
       printf '    %-5s down  mysql://root@127.0.0.1:%s/%s\n' mysql "$MYSQL_PORT" "$DB"
     fi
   fi
+  if have_docker; then
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$MSSQL_CONTAINER"; then
+      printf '    %-5s up    mssql://sa@127.0.0.1:%s/%s\n' mssql "$MSSQL_PORT" "$DB"
+    else
+      printf '    %-5s down  mssql://sa@127.0.0.1:%s/%s\n' mssql "$MSSQL_PORT" "$DB"
+    fi
+  fi
 }
 
 cmd=${1:-up}
@@ -146,6 +208,7 @@ case "$cmd" in
     ensure_dev
     ensure_qa
     ensure_mysql
+    ensure_mssql
     save_connections
     step "Status"; status
     if [[ $cmd == open ]]; then
@@ -165,6 +228,9 @@ case "$cmd" in
     else
       ok "qa not running"
     fi
+    if have_docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$MSSQL_CONTAINER"; then
+      docker stop "$MSSQL_CONTAINER" >/dev/null && ok "sql server stopped"
+    fi
     ;;
-  *) sed -n '2,18p' "$0"; exit 2 ;;
+  *) sed -n '2,21p' "$0"; exit 2 ;;
 esac

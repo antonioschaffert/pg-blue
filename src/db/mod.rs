@@ -7,6 +7,7 @@
 //! `match`es below. Everything above this layer works on `Schema`,
 //! `ResultSet` and `Dialect` only.
 
+mod mssql;
 mod mysql;
 mod postgres;
 pub mod salesforce;
@@ -43,6 +44,7 @@ where
 enum Driver {
     Postgres(postgres::Postgres),
     Mysql(mysql::Mysql),
+    Mssql(mssql::Mssql),
     Salesforce(salesforce::Salesforce),
 }
 
@@ -55,10 +57,12 @@ pub struct Db {
 }
 
 /// SQL flavour differences the UI needs: quoting, paging, default schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Dialect {
     Postgres,
     Mysql,
+    /// Microsoft SQL Server (T-SQL).
+    Mssql,
     /// Salesforce SOQL: read-only, no quoting, no joins or writes.
     Soql,
 }
@@ -69,6 +73,7 @@ impl Dialect {
         match self {
             Dialect::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
             Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
+            Dialect::Mssql => format!("[{}]", ident.replace(']', "]]")),
             // SOQL has no quoted identifiers; API names are always plain.
             Dialect::Soql => ident.to_string(),
         }
@@ -94,7 +99,16 @@ impl Dialect {
         if self == Dialect::Soql && offset == 0 {
             return format!(" LIMIT {limit}");
         }
+        if self == Dialect::Mssql {
+            // OFFSET/FETCH needs an ORDER BY; callers add one (see `needs_order_for_paging`).
+            return format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY");
+        }
         format!(" LIMIT {limit} OFFSET {offset}")
+    }
+
+    /// T-SQL paging (`OFFSET ... FETCH`) only works after an ORDER BY.
+    pub fn needs_order_for_paging(self) -> bool {
+        self == Dialect::Mssql
     }
 
     /// Whether writes (INSERT/UPDATE/DELETE) are possible at all. Salesforce
@@ -129,25 +143,46 @@ pub struct QueryOutcome {
     pub elapsed: Duration,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Schema {
     /// schema name -> relations, sorted.
     pub schemas: BTreeMap<String, Vec<Relation>>,
     /// Sampled structure of json/jsonb columns, keyed by (schema, relation, column).
-    /// Filled in after the schema itself loads.
+    /// Filled in after the schema itself loads (not cached on disk).
+    #[serde(skip)]
     pub json: HashMap<JsonColumn, JsonShape>,
     /// Single- and multi-column foreign keys between loaded relations.
     pub foreign_keys: Vec<ForeignKey>,
     /// Primary key columns, keyed by (schema, relation).
+    #[serde(with = "pair_map")]
     pub primary_keys: HashMap<(String, String), Vec<String>>,
     /// The schema unqualified names resolve to (`public`, or the MySQL database).
     pub default_schema: String,
     /// SQL flavour of the connection this schema came from.
+    #[serde(default)]
     pub dialect: Dialect,
     /// SOQL parent relationships: (object lc, relationship lc) -> (relationship name, target object).
+    #[serde(with = "pair_map")]
     pub sf_parents: HashMap<(String, String), (String, String)>,
     /// SOQL child relationships per object: (relationship name, child object).
+    #[serde(default)]
     pub sf_children: HashMap<String, Vec<(String, String)>>,
+}
+
+/// Serde for maps with tuple keys (JSON keys must be strings): a list of pairs.
+mod pair_map {
+    use std::collections::HashMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<V: Serialize, S: Serializer>(m: &HashMap<(String, String), V>, s: S) -> Result<S::Ok, S::Error> {
+        let mut v: Vec<(&(String, String), &V)> = m.iter().collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<HashMap<(String, String), V>, D::Error> {
+        Ok(Vec::<((String, String), V)>::deserialize(d)?.into_iter().collect())
+    }
 }
 
 impl Default for Dialect {
@@ -156,7 +191,7 @@ impl Default for Dialect {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ForeignKey {
     pub from_schema: String,
     pub from_table: String,
@@ -169,7 +204,7 @@ pub struct ForeignKey {
 /// (schema, relation, column)
 pub type JsonColumn = (String, String, String);
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Relation {
     pub schema: String,
     pub name: String,
@@ -178,7 +213,7 @@ pub struct Relation {
     pub estimated_rows: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RelKind {
     Table,
     View,
@@ -186,7 +221,7 @@ pub enum RelKind {
     Foreign,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
@@ -198,6 +233,9 @@ pub struct ColumnInfo {
 impl ColumnInfo {
     pub fn is_json(&self) -> bool {
         matches!(self.data_type.as_str(), "json" | "jsonb")
+            // SQL Server keeps JSON in nvarchar(max); sample likely columns.
+            || (self.data_type == "nvarchar(max)"
+                && (self.name.ends_with("_json") || matches!(self.name.as_str(), "attributes" | "metadata" | "data" | "payload" | "settings")))
     }
 
     /// Numeric column in either dialect (`int(11)`, `bigint unsigned`, `numeric(10,2)`...).
@@ -206,7 +244,7 @@ impl ColumnInfo {
         let base = t.split(['(', ' ']).next().unwrap_or("");
         matches!(
             base,
-            "integer" | "int" | "bigint" | "smallint" | "tinyint" | "mediumint" | "numeric" | "decimal"
+            "integer" | "int" | "bigint" | "smallint" | "tinyint" | "mediumint" | "numeric" | "decimal" | "smallmoney"
                 | "real" | "double" | "float" | "money" | "currency" | "percent" | "long"
         ) || t.starts_with("double precision")
     }
@@ -214,7 +252,7 @@ impl ColumnInfo {
     /// Timestamp/date column in either dialect.
     pub fn is_time(&self) -> bool {
         let t = self.data_type.to_lowercase();
-        t.starts_with("timestamp") || t == "date" || t.starts_with("datetime")
+        t.starts_with("timestamp") || t == "date" || t.starts_with("datetime") || t == "smalldatetime"
     }
 
     /// Text column in either dialect.
@@ -222,6 +260,7 @@ impl ColumnInfo {
         let t = self.data_type.to_lowercase();
         t == "text" || t.starts_with("character") || t.starts_with("varchar") || t.starts_with("char")
             || t.ends_with("text") || t.starts_with("enum")
+            || t.starts_with("nvarchar") || t.starts_with("nchar")
             || matches!(t.as_str(), "string" | "picklist" | "email" | "phone" | "url" | "textarea")
     }
 
@@ -284,6 +323,7 @@ impl Db {
         let (driver, dialect) = match cfg.kind {
             DbKind::Postgres => (Driver::Postgres(postgres::Postgres::connect(&cfg).await?), Dialect::Postgres),
             DbKind::Mysql => (Driver::Mysql(mysql::Mysql::connect(&cfg).await?), Dialect::Mysql),
+            DbKind::Mssql => (Driver::Mssql(mssql::Mssql::connect(&cfg).await?), Dialect::Mssql),
             DbKind::Salesforce => (Driver::Salesforce(salesforce::Salesforce::connect(&cfg).await?), Dialect::Soql),
         };
         Ok(Db { driver, label: cfg.display_name(), env: cfg.env.clone(), dialect })
@@ -293,6 +333,7 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.cancel().await,
             Driver::Mysql(d) => d.cancel().await,
+            Driver::Mssql(d) => d.cancel().await,
             Driver::Salesforce(d) => d.cancel().await,
         }
     }
@@ -302,6 +343,7 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.run(sql).await,
             Driver::Mysql(d) => d.run(sql).await,
+            Driver::Mssql(d) => d.run(sql).await,
             Driver::Salesforce(d) => d.run(sql).await,
         }
     }
@@ -310,11 +352,16 @@ impl Db {
         let mut schema = match &self.driver {
             Driver::Postgres(d) => d.load_schema().await?,
             Driver::Mysql(d) => d.load_schema().await?,
+            Driver::Mssql(d) => d.load_schema().await?,
             Driver::Salesforce(d) => d.load_schema().await?,
         };
         schema.default_schema = match &self.driver {
             Driver::Postgres(_) => "public".into(),
             Driver::Mysql(d) => d.database().to_string(),
+            Driver::Mssql(d) => {
+                let _ = d.database();
+                "dbo".into()
+            }
             Driver::Salesforce(_) => salesforce::SCHEMA.into(),
         };
         schema.dialect = self.dialect;
@@ -326,6 +373,7 @@ impl Db {
         match &self.driver {
             Driver::Postgres(d) => d.load_json_shapes(columns).await,
             Driver::Mysql(d) => d.load_json_shapes(columns).await,
+            Driver::Mssql(d) => d.load_json_shapes(columns).await,
             Driver::Salesforce(d) => d.load_json_shapes(columns).await,
         }
     }

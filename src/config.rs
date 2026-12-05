@@ -20,17 +20,20 @@ pub enum DbKind {
     #[default]
     Postgres,
     Mysql,
+    /// Microsoft SQL Server / Azure SQL.
+    Mssql,
     /// Read-only: SOQL queries only, never writes.
     Salesforce,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 3] = [DbKind::Postgres, DbKind::Mysql, DbKind::Salesforce];
+    pub const ALL: [DbKind; 4] = [DbKind::Postgres, DbKind::Mysql, DbKind::Mssql, DbKind::Salesforce];
 
     pub fn label(self) -> &'static str {
         match self {
             DbKind::Postgres => "PostgreSQL",
             DbKind::Mysql => "MySQL",
+            DbKind::Mssql => "SQL Server",
             DbKind::Salesforce => "Salesforce",
         }
     }
@@ -39,6 +42,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => 5432,
             DbKind::Mysql => 3306,
+            DbKind::Mssql => 1433,
             DbKind::Salesforce => 443,
         }
     }
@@ -47,6 +51,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => "postgres",
             DbKind::Mysql => "root",
+            DbKind::Mssql => "sa",
             DbKind::Salesforce => "",
         }
     }
@@ -55,6 +60,7 @@ impl DbKind {
         match self {
             DbKind::Postgres => "postgres://user:password@host:5432/dbname",
             DbKind::Mysql => "mysql://user:password@host:3306/dbname",
+            DbKind::Mssql => "mssql://user:password@host:1433/dbname",
             DbKind::Salesforce => "salesforce://<sf org alias>",
         }
     }
@@ -65,6 +71,7 @@ impl DbKind {
         match scheme.as_str() {
             "postgres" | "postgresql" => Some(DbKind::Postgres),
             "mysql" | "mariadb" => Some(DbKind::Mysql),
+            "mssql" | "sqlserver" => Some(DbKind::Mssql),
             "salesforce" | "sf" => Some(DbKind::Salesforce),
             _ => None,
         }
@@ -256,6 +263,18 @@ pub fn target_summary(cfg: &ConnectionConfig) -> String {
 fn target_summary_inner(cfg: &ConnectionConfig) -> String {
     if cfg.kind == DbKind::Salesforce {
         return format!("{} (read-only)", crate::db::salesforce::org_label(cfg));
+    }
+    if !cfg.url.trim().is_empty() && cfg.kind == DbKind::Mssql {
+        return match reqwest::Url::parse(cfg.url.trim()) {
+            Ok(u) => format!(
+                "{}@{}:{}{}",
+                if u.username().is_empty() { "sa" } else { u.username() },
+                u.host_str().unwrap_or("localhost"),
+                u.port().unwrap_or(1433),
+                u.path()
+            ),
+            Err(_) => String::new(),
+        };
     }
     if !cfg.url.trim().is_empty() && cfg.kind == DbKind::Mysql {
         if let Ok(o) = mysql_async::Opts::from_url(cfg.url.trim()) {

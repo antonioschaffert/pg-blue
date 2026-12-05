@@ -2,7 +2,7 @@
 
 # pg-blue
 
-A fast, keyboard-first client for Postgres, MySQL and Salesforce (read-only SOQL) written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
+A fast, keyboard-first client for Postgres, MySQL, SQL Server and Salesforce (read-only SOQL) written in Rust with GPUI (the GPU UI framework behind Zed) and the `gpui-kit` component library. Builds for macOS; the same code should compile on Windows (not yet tested there).
 
 ## Install (macOS)
 
@@ -98,17 +98,31 @@ Salesforce connections are **read-only, permanently**. Only SOQL `SELECT` runs; 
 - **Suggest queries** builds SOQL reads only: latest records, counts, per-month counts, picklist breakdowns, related names and child subqueries.
 - To run the opt-in live test: `PGBLUE_SF_ORG=my-org cargo test salesforce_live -- --ignored --nocapture`. It is read-only and checks that a DELETE gets refused.
 
-SQL Server is next.
+### SQL Server
+
+SQL Server 2012+ and Azure SQL, over TDS (`tiberius`). Use a URL like `mssql://user:password@host:1433/db`, `sqlserver://…`, or an ADO.NET string such as `Server=tcp:host,1433;User Id=…;Password=…`. Add `?encrypt=false` or `?trust_cert=false` to change the TLS defaults. Local hosts connect without TLS; remote hosts require it and trust the server certificate.
+
+- The sidebar shows every schema; `dbo` is the default one.
+- Templates use T-SQL: `[brackets]`, `TOP (n)`, `OFFSET … FETCH`, and `BEGIN TRAN` with `OUTPUT inserted.*` / `deleted.*`.
+- JSON stored in `nvarchar(max)` columns gets key suggestions through `OPENJSON` and `JSON_VALUE`.
+- Cancel sends the in-band attention signal, so the connection stays usable afterwards.
+
+## Caching and loading
+
+Each connection's last schema is cached on disk at `<config dir>/pg-blue/schemas/`. The sidebar and autocomplete work as soon as you connect, showing "cached 5 min ago · refreshing…", and the live schema replaces it in the background. For Salesforce, fields that were loaded on demand are cached too. The blue logo spinner shows while connecting, while the schema loads, and while a query or table page runs.
 
 ## Local dev + QA demo
 
 ```sh
 dev/onboard.sh      # Rust, Postgres 17, build (once)
 brew install mysql  # optional: adds a MySQL tab
-dev/envs.sh open    # dev on :5432, QA on :5433, MySQL on :3306, all seeded, one tab each
+brew install colima docker  # optional: adds a SQL Server tab
+dev/envs.sh open    # dev :5432, QA :5433, MySQL :3306, SQL Server :1433, all seeded, one tab each
 ```
 
 MySQL is seeded from `dev/mysql-seed.sql`, the same shop data in MySQL syntax. `envs.sh` skips it if MySQL isn't installed.
+
+SQL Server runs as Azure SQL Edge in Docker (colima), bound to localhost with a demo `sa` password. It is the SQL Server engine built for ARM; the full SQL Server image crashes under emulation on Apple Silicon. It's seeded from `dev/mssql-seed.sql` using `pg-blue --exec-sql URL FILE`, which splits batches on `GO`.
 
 QA is seeded from `dev/seed.sql` plus `dev/qa-seed.sql`, which puts it one release ahead: a `refunds` table, a `customers.loyalty_tier` column, `warranty`/`badges` JSON keys on products, and 10% higher prices. `dev/envs.sh status`, `reseed` and `down` manage them.
 

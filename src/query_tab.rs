@@ -476,7 +476,20 @@ impl Render for QueryTab {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(DataTable::new(&self.table).stripe(true).small()),
+                    .relative()
+                    .child(DataTable::new(&self.table).stripe(true).small())
+                    .when(self.running, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(theme.background.opacity(0.55))
+                                .child(crate::style::logo_spinner("query-spinner", 64.)),
+                        )
+                    }),
             )
             .child(
                 div()

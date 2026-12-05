@@ -127,6 +127,8 @@ impl TableTab {
         if let Some((col, sort)) = &self.order {
             let dir = if *sort == ColumnSort::Descending { "DESC" } else { "ASC" };
             sql.push_str(&format!(" ORDER BY {} {dir}", d.quote(col)));
+        } else if d.needs_order_for_paging() {
+            sql.push_str(" ORDER BY (SELECT NULL)");
         }
         sql.push_str(&d.limit_offset(PAGE + 1, offset));
         sql
@@ -292,7 +294,20 @@ impl Render for TableTab {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(DataTable::new(&self.table).stripe(true).small()),
+                    .relative()
+                    .child(DataTable::new(&self.table).stripe(true).small())
+                    .when(self.loading, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(theme.background.opacity(0.55))
+                                .child(crate::style::logo_spinner("table-spinner", 64.)),
+                        )
+                    }),
             )
             .child(
                 div()

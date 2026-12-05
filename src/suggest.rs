@@ -37,6 +37,20 @@ fn qualified(schema: &str, name: &str) -> String {
     if schema == default { id(name) } else { format!("{}.{}", id(schema), id(name)) }
 }
 
+fn mssql() -> bool {
+    dialect() == Dialect::Mssql
+}
+
+/// `SELECT <cols> FROM <rest>` capped at `n` rows: `TOP (n)` in T-SQL,
+/// `LIMIT n` elsewhere. `rest` is everything after `FROM `.
+fn select_top(cols: &str, rest: &str, n: usize) -> String {
+    if mssql() {
+        format!("SELECT TOP ({n}) {cols}\nFROM {rest};")
+    } else {
+        format!("SELECT {cols}\nFROM {rest}\nLIMIT {n};")
+    }
+}
+
 fn is_time(c: &ColumnInfo) -> bool {
     c.is_time()
 }
@@ -80,6 +94,10 @@ fn placeholder(c: &ColumnInfo) -> String {
         "boolean" | "bool" => "false".into(),
         "jsonb" | "json" => "'{}'".into(),
         "uuid" => "gen_random_uuid()".into(),
+        "uniqueidentifier" => "NEWID()".into(),
+        "bit" => "0".into(),
+        "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" if mssql() => "SYSDATETIME()".into(),
+        "date" if mssql() => "CAST(GETDATE() AS date)".into(),
         "datetime" => "now()".into(),
         "year" => "year(curdate())".into(),
         "date" => "current_date".into(),
@@ -135,14 +153,23 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
             )
         };
         let returning = if key_names.is_empty() { "*".to_string() } else { key_names.iter().map(|k| id(k)).collect::<Vec<_>>().join(", ") };
-        let returning = if dialect().has_returning() {
+        let output = if mssql() {
+            let keys = if key_names.is_empty() { "*".to_string() } else { key_names.iter().map(|k| format!("inserted.{}", id(k))).collect::<Vec<_>>().join(", ") };
+            let keys = if keys == "*" { "inserted.*".to_string() } else { keys };
+            format!("\nOUTPUT {keys}")
+        } else {
+            String::new()
+        };
+        let returning = if mssql() {
+            ";".to_string()
+        } else if dialect().has_returning() {
             format!("\nRETURNING {returning};")
         } else {
             ";\nSELECT LAST_INSERT_ID();".into()
         };
         out.push(Suggestion {
             title: "Insert a row".into(),
-            sql: format!("INSERT INTO {t} ({cols})\nVALUES (\n{vals}\n){returning}{skipped}"),
+            sql: format!("INSERT INTO {t} ({cols}){output}\nVALUES (\n{vals}\n){returning}{skipped}"),
         });
     }
 
@@ -165,7 +192,11 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
                 .join(",\n");
             out.push(Suggestion {
                 title: "Update a row by primary key".into(),
-                sql: if dialect().has_returning() {
+                sql: if mssql() {
+                    format!(
+                        "-- Delete the lines you don't want to change.\nBEGIN TRAN;\nUPDATE {t}\nSET\n{sets}\nOUTPUT inserted.*\nWHERE {where_pk};\n-- Check the result, then COMMIT; (or ROLLBACK;)"
+                    )
+                } else if dialect().has_returning() {
                     format!(
                         "-- Delete the lines you don't want to change.\nBEGIN;\nUPDATE {t}\nSET\n{sets}\nWHERE {where_pk}\nRETURNING *;\n-- Check the result, then COMMIT; (or ROLLBACK;)"
                     )
@@ -178,7 +209,9 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
         }
         out.push(Suggestion {
             title: "Delete a row by primary key".into(),
-            sql: if dialect().has_returning() {
+            sql: if mssql() {
+                format!("BEGIN TRAN;\nDELETE FROM {t}\nOUTPUT deleted.*\nWHERE {where_pk};\n-- Check the result, then COMMIT; (or ROLLBACK;)")
+            } else if dialect().has_returning() {
                 format!("BEGIN;\nDELETE FROM {t}\nWHERE {where_pk}\nRETURNING *;\n-- Check the result, then COMMIT; (or ROLLBACK;)")
             } else {
                 format!(
@@ -315,11 +348,11 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
     match time {
         Some(tc) => out.push(Suggestion {
             title: format!("Latest rows by {}", tc.name),
-            sql: format!("SELECT *\nFROM {t}\nORDER BY {} DESC\nLIMIT 100;", id(&tc.name)),
+            sql: select_top("*", &format!("{t}\nORDER BY {} DESC", id(&tc.name)), 100),
         }),
         None => out.push(Suggestion {
             title: "First 100 rows".into(),
-            sql: format!("SELECT *\nFROM {t}\nLIMIT 100;"),
+            sql: select_top("*", &t, 100),
         }),
     }
 
@@ -344,9 +377,10 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
             .unwrap_or_default();
         out.push(Suggestion {
             title: format!("Join {} via {}", fk.to_table, fk.from_columns.join(", ")),
-            sql: format!(
-                "SELECT {a}.*{label_col}\nFROM {t} {a}\nJOIN {} {ta} ON {on}\nLIMIT 100;",
-                qualified(&fk.to_schema, &fk.to_table)
+            sql: select_top(
+                &format!("{a}.*{label_col}"),
+                &format!("{t} {a}\nJOIN {} {ta} ON {on}", qualified(&fk.to_schema, &fk.to_table)),
+                100,
             ),
         });
     }
@@ -368,27 +402,33 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
         let counted = format!("{ca}.{}", id(&fk.from_columns[0]));
         out.push(Suggestion {
             title: format!("Count {} per row", fk.from_table),
-            sql: format!(
-                "SELECT {keys}, count({counted}) AS {}\nFROM {t} {a}\nLEFT JOIN {} {ca} ON {on}\nGROUP BY {keys}\nORDER BY {} DESC\nLIMIT 100;",
-                id(&format!("{}_count", fk.from_table)),
-                qualified(&fk.from_schema, &fk.from_table),
-                id(&format!("{}_count", fk.from_table)),
+            sql: select_top(
+                &format!("{keys}, count({counted}) AS {}", id(&format!("{}_count", fk.from_table))),
+                &format!(
+                    "{t} {a}\nLEFT JOIN {} {ca} ON {on}\nGROUP BY {keys}\nORDER BY {} DESC",
+                    qualified(&fk.from_schema, &fk.from_table),
+                    id(&format!("{}_count", fk.from_table)),
+                ),
+                100,
             ),
         });
     }
 
     // Per-day counts on the time column.
     if let Some(tc) = time {
+        let day = match dialect() {
+            Dialect::Mysql => format!("DATE({})", id(&tc.name)),
+            Dialect::Mssql => format!("CAST({} AS date)", id(&tc.name)),
+            _ => format!("date_trunc('day', {})", id(&tc.name)),
+        };
         out.push(Suggestion {
             title: format!("Rows per day ({})", tc.name),
-            sql: format!(
-                "SELECT {day} AS day, count(*)\nFROM {t}\nGROUP BY 1\nORDER BY 1 DESC\nLIMIT 60;",
-                day = if dialect() == Dialect::Mysql {
-                    format!("DATE({})", id(&tc.name))
-                } else {
-                    format!("date_trunc('day', {})", id(&tc.name))
-                }
-            ),
+            // T-SQL can't GROUP BY / ORDER BY ordinal positions.
+            sql: if mssql() {
+                select_top(&format!("{day} AS day, count(*) AS n"), &format!("{t}\nGROUP BY {day}\nORDER BY day DESC"), 60)
+            } else {
+                format!("SELECT {day} AS day, count(*)\nFROM {t}\nGROUP BY 1\nORDER BY 1 DESC\nLIMIT 60;")
+            },
         });
     }
 
@@ -401,7 +441,11 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
     }) {
         out.push(Suggestion {
             title: format!("Breakdown by {}", c.name),
-            sql: format!("SELECT {c}, count(*)\nFROM {t}\nGROUP BY 1\nORDER BY 2 DESC;", c = id(&c.name)),
+            sql: if mssql() {
+                format!("SELECT {c}, count(*) AS n\nFROM {t}\nGROUP BY {c}\nORDER BY n DESC;", c = id(&c.name))
+            } else {
+                format!("SELECT {c}, count(*)\nFROM {t}\nGROUP BY 1\nORDER BY 2 DESC;", c = id(&c.name))
+            },
         });
     }
 
@@ -414,6 +458,8 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
                 let n = id(&c.name);
                 let avg = if dialect() == Dialect::Mysql {
                     format!("round(avg({n}), 2)")
+                } else if mssql() {
+                    format!("CAST(avg(CAST({n} AS decimal(20,2))) AS decimal(20,2))")
                 } else {
                     format!("avg({n})::numeric(20,2)")
                 };
@@ -434,7 +480,9 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
     for c in cols.iter().filter(|c| c.is_json()) {
         let col = id(&c.name);
         let mysql = dialect() == Dialect::Mysql;
-        let keys_sql = if mysql {
+        let keys_sql = if mssql() {
+            format!("SELECT k.[key], count(*) AS n\nFROM {t}\nCROSS APPLY OPENJSON({col}) AS k\nWHERE ISJSON({col}) = 1\nGROUP BY k.[key]\nORDER BY n DESC;")
+        } else if mysql {
             format!(
                 "SELECT k.key_name AS `key`, count(*)\nFROM {t},\n  JSON_TABLE(JSON_KEYS({col}), '$[*]' COLUMNS (key_name VARCHAR(255) PATH '$')) AS k\nGROUP BY 1\nORDER BY 2 DESC;"
             )
@@ -462,6 +510,15 @@ fn suggest_reads(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
             } else {
                 format!("'{}'", key.replace('\'', "''"))
             };
+            if mssql() {
+                let path = format!("'$.\"{}\"'", key.replace('\'', "''").replace('"', "\\\""));
+                let expr = format!("JSON_VALUE({col}, {path})");
+                out.push(Suggestion {
+                    title: format!("Breakdown by {}.{key}", c.name),
+                    sql: format!("SELECT {expr} AS {}, count(*) AS n\nFROM {t}\nGROUP BY {expr}\nORDER BY n DESC;", id(key)),
+                });
+                continue;
+            }
             out.push(Suggestion {
                 title: format!("Breakdown by {}->>{lit}", c.name),
                 sql: format!("SELECT {col}->>{lit} AS {}, count(*)\nFROM {t}\nGROUP BY 1\nORDER BY 2 DESC;", id(key)),
@@ -733,6 +790,25 @@ mod live {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let mut res: anyhow::Result<()> = Ok(());
+                    if schema.dialect == crate::db::Dialect::Mssql {
+                        // T-SQL has no EXPLAIN: NOEXEC compiles the batch without running it.
+                        let body: String = cleaned
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !matches!(s.to_uppercase().as_str(), "BEGIN TRAN" | "COMMIT" | "ROLLBACK"))
+                            .map(|s| format!("{s};"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        res = db.run(&format!("SET NOEXEC ON;\n{body}\nSET NOEXEC OFF;")).await.map(|_| ());
+                        let _ = db.run("SET NOEXEC OFF").await;
+                        let ok = res.is_ok();
+                        if !ok {
+                            failures += 1;
+                        }
+                        println!("{} {}.{} :: {}{}", if ok { "OK  " } else { "FAIL" }, rel.schema, rel.name, s.title,
+                            res.err().map(|e| format!("\n     {e:#}\n{}", s.sql)).unwrap_or_default());
+                        continue;
+                    }
                     for stmt in cleaned.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                         let upper = stmt.to_uppercase();
                         if matches!(upper.as_str(), "BEGIN" | "START TRANSACTION" | "COMMIT" | "ROLLBACK")
