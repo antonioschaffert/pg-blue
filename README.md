@@ -119,6 +119,24 @@ SQL Server 2012+ and Azure SQL, over TDS (`tiberius`). Use a URL like `mssql://u
 - **Reconnect**: a dropped Postgres connection reconnects on the next query, for example after a server restart or an idle timeout.
 - **Name safety**: connecting with a name that's already used by a connection pointing somewhere else saves it as "Name (2)" instead of overwriting the old one.
 
+## PostgreSQL extras
+
+- **Visual EXPLAIN** (Cmd+E, or Opt+Cmd+E for ANALYZE) shows the plan as a tree.
+  - Each step gets a bar for its share of the time or cost, and steps taking 30% or more are highlighted.
+  - It also flags sequential scans over many rows, row estimates that are off by 10x or more, and sorts that spill to disk.
+  - EXPLAIN ANALYZE of a write runs inside `BEGIN … ROLLBACK`, so nothing changes.
+- **Transactions**: after `BEGIN`, a banner says the transaction is open, with Commit and Roll back buttons. If a statement fails inside it, the banner turns red and says so.
+- **Server notices**: `RAISE NOTICE`, warnings and info messages appear above the results.
+- **Read-only connections** (a checkbox on the connect form): Postgres enforces it on the server with `default_transaction_read_only`. Other databases are checked in the app, and the write templates are hidden.
+- **Show definition (DDL)**: right-click a table or view to get its CREATE script, rebuilt from the system catalogs. It includes columns, defaults, identity columns, constraints, indexes, comments and the size on disk.
+- **Activity & health** (chart button in the sidebar) opens one tab of read-only diagnostics:
+  - running and blocked queries, and sessions idle in a transaction;
+  - largest tables, dead rows and vacuum status;
+  - tables read mostly by sequential scans, unused indexes, and foreign keys without an index (with a suggested `CREATE INDEX`);
+  - cache hit ratio, `pg_stat_statements`, and the settings worth checking.
+- **Enum autocomplete**: after `status = '`, `<> '` or `IN ('`, suggestions offer the enum's values in order.
+- **Column comments** (`COMMENT ON COLUMN`) appear in autocomplete and in the sidebar tooltips.
+
 ## Caching and loading
 
 Each connection's last schema is cached on disk at `<config dir>/pg-blue/schemas/`. The sidebar and autocomplete work as soon as you connect, showing "cached 5 min ago · refreshing…", and the live schema replaces it in the background. For Salesforce, fields that were loaded on demand are cached too. The blue logo spinner shows while connecting, while the schema loads, and while a query or table page runs.

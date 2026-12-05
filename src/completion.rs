@@ -252,6 +252,9 @@ fn candidates_inner(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (u
             .unwrap_or_default();
         return (ctx.arrow_start, items);
     }
+    if let Some(items) = enum_candidates(sql, offset, schema) {
+        return items;
+    }
     let before = &sql[..offset];
     // The word being typed (no dots).
     let word_start = before
@@ -289,7 +292,7 @@ fn candidates_inner(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (u
                     label: c.name.clone(),
                     insert: ident(&c.name),
                     kind: CompletionItemKind::FIELD,
-                    detail: Some(c.data_type.clone()),
+                    detail: Some(col_detail(c, None)),
                     rank: 0,
                 });
             }
@@ -335,7 +338,7 @@ fn candidates_inner(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (u
                     label: c.name.clone(),
                     insert: ident(&c.name),
                     kind: CompletionItemKind::FIELD,
-                    detail: Some(format!("{} · {}", c.data_type, rel.name)),
+                    detail: Some(col_detail(c, Some(&rel.name))),
                     rank: 0,
                 });
             }
@@ -543,6 +546,95 @@ fn json_candidates(ctx: &JsonContext, shape: &JsonShape) -> Vec<Candidate> {
         .collect();
     out.sort_by(|(a, ca), (b, cb)| a.total_cmp(b).then_with(|| ca.label.cmp(&cb.label)));
     out.into_iter().map(|(_, c)| c).take(150).collect()
+}
+
+/// "integer · orders · Customer who placed it" (type, table, comment).
+fn col_detail(c: &crate::db::ColumnInfo, table: Option<&str>) -> String {
+    let mut d = c.data_type.clone();
+    if let Some(t) = table {
+        d.push_str(" · ");
+        d.push_str(t);
+    }
+    if let Some(comment) = c.comment.as_deref().filter(|s| !s.is_empty()) {
+        d.push_str(" · ");
+        d.extend(comment.chars().take(80));
+    }
+    d
+}
+
+/// After `<enum column> = '`, `<> '` or `IN ('`, the enum's labels.
+fn enum_candidates(sql: &str, offset: usize, schema: &Schema) -> Option<(usize, Vec<Candidate>)> {
+    if schema.enums.is_empty() {
+        return None;
+    }
+    let before = &sql[..offset];
+    // Inside an open string literal: find its opening quote.
+    let quote = before.rfind('\'')?;
+    if before[..quote].matches('\'').count() % 2 == 1 {
+        return None; // that quote closes an earlier literal
+    }
+    let typed = &before[quote + 1..];
+    if typed.contains(['\'', '\n']) {
+        return None;
+    }
+    // Walk back over `=`, `<>`, `!=`, `IN (`, and earlier list items.
+    let mut head = before[..quote].trim_end();
+    loop {
+        if let Some(h) = head.strip_suffix(',') {
+            // `IN ('a', '|`: skip the previous literal.
+            let h = h.trim_end();
+            let Some(h) = h.strip_suffix('\'') else { return None };
+            let open = h.rfind('\'')?;
+            head = h[..open].trim_end();
+            continue;
+        }
+        break;
+    }
+    let head = head
+        .strip_suffix('(')
+        .map(|h| h.trim_end())
+        .and_then(|h| h.strip_suffix("in").or_else(|| h.strip_suffix("IN")).or_else(|| h.strip_suffix("In")))
+        .or_else(|| head.strip_suffix("<>"))
+        .or_else(|| head.strip_suffix("!="))
+        .or_else(|| head.strip_suffix('='))?
+        .trim_end();
+    // The column (optionally alias-qualified) right before the operator.
+    let start = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(is_ident_char(*c) || *c == '.' || *c == '"'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let expr = head[start..].trim_matches('"');
+    let (qual, col) = match expr.rsplit_once('.') {
+        Some((q, c)) => (Some(q.trim_matches('"').to_lowercase()), c.trim_matches('"')),
+        None => (None, expr),
+    };
+    let refs = referenced_relations(sql, schema);
+    let rels: Vec<&Relation> = match &qual {
+        Some(q) => refs.get(q).copied().into_iter().collect(),
+        None => refs.values().copied().collect(),
+    };
+    let ty = rels
+        .iter()
+        .flat_map(|r| r.columns.iter())
+        .find(|c| c.name.eq_ignore_ascii_case(col))
+        .map(|c| c.data_type.clone())?;
+    let labels = schema.enums.get(&ty).or_else(|| schema.enums.iter().find(|(k, _)| k.rsplit('.').next() == Some(ty.as_str())).map(|(_, v)| v))?;
+    let closing = sql[offset..].starts_with('\'');
+    let typed_lc = typed.to_lowercase();
+    let items = labels
+        .iter()
+        .filter(|l| l.to_lowercase().starts_with(&typed_lc))
+        .map(|l| Candidate {
+            label: l.clone(),
+            insert: if closing { l.replace('\'', "''") } else { format!("{}'", l.replace('\'', "''")) },
+            kind: CompletionItemKind::ENUM_MEMBER,
+            detail: Some(format!("{ty} value")),
+            rank: 0,
+        })
+        .collect();
+    Some((quote + 1, items))
 }
 
 fn relation_candidate(r: &Relation, qualified: bool, rank: u8) -> Candidate {
@@ -796,7 +888,7 @@ fn soql_candidates(sql: &str, offset: usize, schema: &Schema, auto: bool) -> (us
                 label: c.name.clone(),
                 insert: c.name.clone(),
                 kind: CompletionItemKind::FIELD,
-                detail: Some(format!("{} · {}", c.data_type, rel.name)),
+                detail: Some(col_detail(c, Some(&rel.name))),
                 rank: 0,
             });
         }
@@ -1160,5 +1252,26 @@ mod tests {
     fn soql_objects_after_from() {
         let l = soql_labels("SELECT Id FROM Acc|");
         assert_eq!(l, vec!["Account"]);
+    }
+
+    #[test]
+    fn enum_values_after_equals_and_in() {
+        let mut s = schema();
+        s.schemas.get_mut("public").unwrap()[1].columns.push(ColumnInfo {
+            name: "state".into(),
+            data_type: "order_state".into(),
+            ..Default::default()
+        });
+        s.enums.insert("order_state".into(), vec!["pending".into(), "paid".into(), "shipped".into()]);
+        let at = |sql: &str| {
+            let offset = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            candidates_with(&sql, offset, &s, false).1.into_iter().map(|c| c.label).collect::<Vec<_>>()
+        };
+        assert_eq!(at("select * from orders where state = '|"), vec!["pending", "paid", "shipped"]);
+        assert_eq!(at("select * from orders o where o.state = 'p|"), vec!["pending", "paid"]);
+        assert_eq!(at("select * from orders where state in ('paid', 's|"), vec!["shipped"]);
+        // Not an enum column: no enum values.
+        assert!(!at("select * from orders where status = '|").contains(&"paid".to_string()));
     }
 }

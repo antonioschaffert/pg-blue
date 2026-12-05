@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap, HashMap}, time::{Duration, Instant}};
 
 use anyhow::{Context as _, Result};
-use tokio_postgres::{CancelToken, Client, Config, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
 
 use super::{ColumnInfo, ForeignKey, JsonColumn, QueryOutcome, RelKind, Relation, ResultSet, Schema, spawn};
 use crate::config::ConnectionConfig;
@@ -28,6 +28,8 @@ pub struct Postgres {
     /// (restart, idle timeout, network change).
     inner: tokio::sync::RwLock<(Client, CancelToken)>,
     config: Config,
+    /// Server notices collected while a query runs (NOTICE, WARNING, RAISE ...).
+    notices: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Postgres {
@@ -49,16 +51,42 @@ impl Postgres {
         };
         pg.application_name("pg-blue");
         pg.connect_timeout(Duration::from_secs(10));
+        if cfg.read_only {
+            // The server rejects writes in every transaction of this session
+            // (a user can still SET it off, but it can't happen by accident).
+            pg.options("-c default_transaction_read_only=on");
+        }
         pg.keepalives(true);
-        let pair = Self::open(&pg).await?;
-        Ok(Postgres { inner: tokio::sync::RwLock::new(pair), config: pg })
+        let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pair = Self::open(&pg, notices.clone()).await?;
+        Ok(Postgres { inner: tokio::sync::RwLock::new(pair), config: pg, notices })
     }
 
-    async fn open(pg: &Config) -> Result<(Client, CancelToken)> {
-        let (client, connection) = pg.connect(tls()?).await?;
+    async fn open(pg: &Config, notices: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<(Client, CancelToken)> {
+        let (client, mut connection) = pg.connect(tls()?).await?;
+        // Drive the connection ourselves so server notices aren't dropped.
         spawn(async move {
-            if let Err(err) = connection.await {
-                eprintln!("connection closed: {err}");
+            let mut stream = futures::stream::poll_fn(move |cx| connection.poll_message(cx));
+            use futures::StreamExt as _;
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(AsyncMessage::Notice(n)) => {
+                        let mut text = format!("{}: {}", n.severity(), n.message());
+                        if let Some(d) = n.detail() {
+                            text.push_str(&format!(" ({d})"));
+                        }
+                        if let Ok(mut v) = notices.lock() {
+                            if v.len() < 500 {
+                                v.push(text);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("connection closed: {err}");
+                        break;
+                    }
+                }
             }
         });
         let cancel = client.cancel_token();
@@ -75,7 +103,9 @@ impl Postgres {
         }
         let mut w = self.inner.write().await;
         if w.0.is_closed() {
-            *w = Self::open(&self.config).await.context("the connection was lost and reconnecting failed")?;
+            *w = Self::open(&self.config, self.notices.clone())
+                .await
+                .context("the connection was lost and reconnecting failed")?;
         }
         drop(w);
         Ok(self.inner.read().await)
@@ -91,8 +121,30 @@ impl Postgres {
     /// type comes back as text and multiple statements are allowed.
     pub async fn run(&self, sql: &str) -> Result<QueryOutcome> {
         let started = Instant::now();
-        let messages = self.client().await?.0.simple_query(sql).await?;
+        if let Ok(mut v) = self.notices.lock() {
+            v.clear();
+        }
+        let guard = self.client().await?;
+        let messages = guard.0.simple_query(sql).await;
         let elapsed = started.elapsed();
+        // Transaction state after the batch, in one round-trip: inside an open
+        // transaction now() is frozen at BEGIN, so it differs from the
+        // statement's own timestamp; in a failed one any query errors.
+        let txn = match guard.0.simple_query("SELECT now() = statement_timestamp()").await {
+            Ok(rows) => match rows.iter().find_map(|m| match m {
+                SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+                _ => None,
+            }) {
+                Some(v) if v == "f" => super::TxnState::Open,
+                _ => super::TxnState::Idle,
+            },
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                super::TxnState::Failed
+            }
+            Err(_) => super::TxnState::Idle,
+        };
+        drop(guard);
+        let messages = messages?;
 
         let mut result: Option<ResultSet> = None;
         let mut current: Option<ResultSet> = None;
@@ -131,11 +183,8 @@ impl Postgres {
             summary = format!("{} rows", set.rows.len());
             result = Some(set);
         }
-        Ok(QueryOutcome {
-            result,
-            summary,
-            elapsed,
-        })
+        let notices = self.notices.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+        Ok(QueryOutcome { result, summary, elapsed, notices, txn })
     }
 
     pub async fn load_schema(&self) -> Result<Schema> {
@@ -149,7 +198,8 @@ impl Postgres {
             ORDER BY 1, 2";
         const COLUMNS: &str = "
             SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
-                   a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '', a.attnotnull
+                   a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> '', a.attnotnull,
+                   col_description(c.oid, a.attnum)
             FROM pg_attribute a
             JOIN pg_class c ON c.oid = a.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -181,13 +231,19 @@ impl Postgres {
             JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE i.indisprimary AND n.nspname NOT IN ('pg_catalog', 'information_schema')";
 
+        const ENUMS: &str = "
+            SELECT format_type(t.oid, NULL), array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
+            FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+            GROUP BY t.oid";
+
         let guard = self.client().await?;
         let client = &guard.0;
-        let (rels, cols, fks, pks) = tokio::try_join!(
+        let (rels, cols, fks, pks, enums) = tokio::try_join!(
             client.query(RELATIONS, &[]),
             client.query(COLUMNS, &[]),
             client.query(FOREIGN_KEYS, &[]),
-            client.query(PRIMARY_KEYS, &[])
+            client.query(PRIMARY_KEYS, &[]),
+            client.query(ENUMS, &[])
         )?;
 
         let mut columns: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
@@ -200,10 +256,12 @@ impl Postgres {
                     data_type: row.get(3),
                     has_default: row.get(4),
                     not_null: row.get(5),
+                    comment: row.get(6),
                 });
         }
 
         let mut schema = Schema::default();
+        schema.enums = enums.iter().map(|r| (r.get::<_, String>(0), r.get::<_, Vec<String>>(1))).collect();
         schema.foreign_keys = fks
             .iter()
             .map(|r| ForeignKey {
@@ -242,6 +300,83 @@ impl Postgres {
                 });
         }
         Ok(schema)
+    }
+
+    /// A `CREATE TABLE` / `CREATE VIEW` script for one relation, rebuilt from
+    /// the catalogs: columns with types, defaults and NOT NULL, constraints,
+    /// indexes, comments, and the view definition for views.
+    pub async fn ddl(&self, schema: &str, name: &str) -> Result<String> {
+        const SQL: &str = r#"
+        WITH rel AS (
+          SELECT c.oid, c.relkind, quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS qname
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND c.relname = $2
+        )
+        SELECT
+          rel.relkind::text,
+          rel.qname,
+          CASE WHEN rel.relkind IN ('v', 'm') THEN pg_get_viewdef(rel.oid, true) END,
+          (SELECT string_agg(
+                    '  ' || quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)
+                    || CASE WHEN a.attidentity = 'a' THEN ' GENERATED ALWAYS AS IDENTITY'
+                            WHEN a.attidentity = 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' ELSE '' END
+                    || CASE WHEN a.attgenerated = 's' THEN ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') STORED'
+                            WHEN d.adbin IS NOT NULL THEN ' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid) ELSE '' END
+                    || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END,
+                    E',
+' ORDER BY a.attnum)
+           FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+           WHERE a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped),
+          (SELECT string_agg('  CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid, true),
+                             E',
+' ORDER BY contype DESC, conname)
+           FROM pg_constraint WHERE conrelid = rel.oid AND contype IN ('p', 'u', 'f', 'c', 'x')),
+          (SELECT string_agg(pg_get_indexdef(i.indexrelid) || ';', E'
+' ORDER BY ic.relname)
+           FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+           WHERE i.indrelid = rel.oid
+             AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)),
+          obj_description(rel.oid, 'pg_class'),
+          (SELECT string_agg('COMMENT ON COLUMN ' || rel.qname || '.' || quote_ident(a.attname)
+                             || ' IS ' || quote_literal(col_description(rel.oid, a.attnum)) || ';', E'
+' ORDER BY a.attnum)
+           FROM pg_attribute a WHERE a.attrelid = rel.oid AND a.attnum > 0 AND col_description(rel.oid, a.attnum) IS NOT NULL),
+          pg_size_pretty(pg_total_relation_size(rel.oid))
+        FROM rel"#;
+        let guard = self.client().await?;
+        let row = guard
+            .0
+            .query_opt(SQL, &[&schema, &name])
+            .await?
+            .with_context(|| format!("{schema}.{name} not found"))?;
+        let kind: String = row.get(0);
+        let qname: String = row.get(1);
+        let viewdef: Option<String> = row.get(2);
+        let cols: Option<String> = row.get(3);
+        let cons: Option<String> = row.get(4);
+        let idx: Option<String> = row.get(5);
+        let comment: Option<String> = row.get(6);
+        let col_comments: Option<String> = row.get(7);
+        let size: Option<String> = row.get(8);
+        let mut out = format!("-- {qname}{}\n", size.map(|s| format!("  ({s} on disk)")).unwrap_or_default());
+        match (kind.as_str(), viewdef) {
+            ("v", Some(def)) => out.push_str(&format!("CREATE OR REPLACE VIEW {qname} AS\n{}\n", def.trim_end())),
+            ("m", Some(def)) => out.push_str(&format!("CREATE MATERIALIZED VIEW {qname} AS\n{}\n", def.trim_end())),
+            _ => {
+                let body = [cols, cons].into_iter().flatten().collect::<Vec<_>>().join(",\n");
+                out.push_str(&format!("CREATE TABLE {qname} (\n{body}\n);\n"));
+            }
+        }
+        if let Some(idx) = idx {
+            out.push_str(&format!("\n{idx}\n"));
+        }
+        if let Some(c) = comment {
+            out.push_str(&format!("\nCOMMENT ON TABLE {qname} IS '{}';\n", c.replace('\'', "''")));
+        }
+        if let Some(c) = col_comments {
+            out.push_str(&format!("{}{c}\n", if out.ends_with(";\n") && !out.contains("COMMENT ON TABLE") { "\n" } else { "" }));
+        }
+        Ok(out)
     }
 
     /// Samples up to `SAMPLE_ROWS` non-null values of each column. The inner
@@ -294,6 +429,57 @@ mod live {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let out = db.run("SELECT 42 AS answer").await.expect("reconnects after the backend is killed");
             assert_eq!(out.result.unwrap().rows[0][0].as_deref(), Some("42"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod live_features {
+    use crate::config::ConnectionConfig;
+    use crate::db::{Db, TxnState};
+
+    /// Notices, transaction state, read-only mode, enums, comments and DDL:
+    /// `PGBLUE_LIVE_PG=postgres://you@localhost:5432/shop cargo test pg_features_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pg_features_live() {
+        let url = std::env::var("PGBLUE_LIVE_PG").expect("PGBLUE_LIVE_PG");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = Db::connect(ConnectionConfig { url: url.clone(), ..Default::default() }).await.unwrap();
+            // Notices from RAISE come back with the result.
+            let out = db.run("SELECT refresh_order_stats()").await.unwrap();
+            println!("notices: {:?}", out.notices);
+            assert!(out.notices.iter().any(|n| n.starts_with("NOTICE: orders in the last day")));
+            assert_eq!(out.txn, TxnState::Idle);
+            // Transaction tracking: open, failed, closed.
+            assert_eq!(db.run("BEGIN").await.unwrap().txn, TxnState::Open);
+            assert_eq!(db.run("SELECT 1").await.unwrap().txn, TxnState::Open);
+            assert!(db.run("SELECT * FROM nope").await.is_err());
+            assert_eq!(db.run("ROLLBACK").await.unwrap().txn, TxnState::Idle);
+            // Schema: enums and comments.
+            let schema = db.load_schema().await.unwrap();
+            assert_eq!(schema.enums.get("fulfillment").unwrap()[0], "awaiting_stock");
+            let orders = schema.find(None, "orders").unwrap();
+            let c = orders.columns.iter().find(|c| c.name == "customer_id").unwrap();
+            assert_eq!(c.comment.as_deref(), Some("Customer who placed the order"));
+            // DDL.
+            let ddl = db.ddl("public", "orders").await.unwrap().unwrap();
+            println!("{ddl}");
+            assert!(ddl.contains("CREATE TABLE public.orders ("));
+            assert!(ddl.contains("FOREIGN KEY (customer_id) REFERENCES customers(id)"));
+            assert!(ddl.contains("COMMENT ON COLUMN public.orders.customer_id"));
+            let view = db.ddl("public", "recent_orders").await.unwrap().unwrap();
+            assert!(view.contains("CREATE OR REPLACE VIEW public.recent_orders AS"));
+            // Read-only: the server refuses writes.
+            let ro = Db::connect(ConnectionConfig { url, read_only: true, ..Default::default() }).await.unwrap();
+            let Err(err) = ro.run("UPDATE orders SET notes = 'x' WHERE id = 1").await else {
+                panic!("read-only connection accepted a write");
+            };
+            let msg = crate::table_tab::format_error(&err);
+            println!("read-only: {msg}");
+            assert!(msg.contains("read-only transaction"));
+            assert!(ro.run("SELECT count(*) FROM orders").await.is_ok());
         });
     }
 }

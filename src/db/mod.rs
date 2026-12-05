@@ -54,6 +54,8 @@ pub struct Db {
     /// The connection's badge setting (see `ConnectionConfig::env`).
     pub env: String,
     pub dialect: Dialect,
+    /// Writes are refused (see `ConnectionConfig::read_only`).
+    pub read_only: bool,
 }
 
 /// SQL flavour differences the UI needs: quoting, paging, default schema.
@@ -128,6 +130,14 @@ impl Dialect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TxnState {
+    #[default]
+    Idle,
+    Open,
+    Failed,
+}
+
 /// A query result with every value rendered as Postgres' text representation.
 #[derive(Default, Clone)]
 pub struct ResultSet {
@@ -138,6 +148,11 @@ pub struct ResultSet {
 pub struct QueryOutcome {
     /// The last statement that returned rows, if any.
     pub result: Option<ResultSet>,
+    /// Server messages raised while running (Postgres NOTICE/WARNING/INFO, RAISE).
+    pub notices: Vec<String>,
+    /// Postgres: the session is inside a transaction (BEGIN without COMMIT yet),
+    /// or a failed one that needs ROLLBACK.
+    pub txn: TxnState,
     /// Command tag style summary, e.g. "UPDATE 3".
     pub summary: String,
     pub elapsed: Duration,
@@ -167,6 +182,9 @@ pub struct Schema {
     /// SOQL child relationships per object: (relationship name, child object).
     #[serde(default)]
     pub sf_children: HashMap<String, Vec<(String, String)>>,
+    /// Postgres enum types: type name (as `format_type` prints it) -> labels in order.
+    #[serde(default)]
+    pub enums: HashMap<String, Vec<String>>,
 }
 
 /// Serde for maps with tuple keys (JSON keys must be strings): a list of pairs.
@@ -228,6 +246,9 @@ pub struct ColumnInfo {
     /// Has a default, identity or generated value (can be left out of INSERTs).
     pub has_default: bool,
     pub not_null: bool,
+    /// `COMMENT ON COLUMN` text (Postgres), shown in completion and the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 impl ColumnInfo {
@@ -326,7 +347,13 @@ impl Db {
             DbKind::Mssql => (Driver::Mssql(mssql::Mssql::connect(&cfg).await?), Dialect::Mssql),
             DbKind::Salesforce => (Driver::Salesforce(salesforce::Salesforce::connect(&cfg).await?), Dialect::Soql),
         };
-        Ok(Db { driver, label: cfg.display_name(), env: cfg.env.clone(), dialect })
+        Ok(Db {
+            driver,
+            label: cfg.display_name(),
+            env: cfg.env.clone(),
+            dialect,
+            read_only: cfg.read_only || cfg.kind == DbKind::Salesforce,
+        })
     }
 
     pub async fn cancel(&self) -> Result<()> {
@@ -340,6 +367,10 @@ impl Db {
 
     /// Runs one or more statements; every value comes back as text.
     pub async fn run(&self, sql: &str) -> Result<QueryOutcome> {
+        // Postgres enforces read-only on the server; others are checked here.
+        if self.read_only && !matches!(self.driver, Driver::Postgres(_)) && crate::history::is_write(sql) {
+            anyhow::bail!("This connection is read-only: writes are turned off in its connection settings.");
+        }
         match &self.driver {
             Driver::Postgres(d) => d.run(sql).await,
             Driver::Mysql(d) => d.run(sql).await,
@@ -375,6 +406,14 @@ impl Db {
             Driver::Mysql(d) => d.load_json_shapes(columns).await,
             Driver::Mssql(d) => d.load_json_shapes(columns).await,
             Driver::Salesforce(d) => d.load_json_shapes(columns).await,
+        }
+    }
+
+    /// CREATE script for a relation (Postgres). `None` for other drivers.
+    pub async fn ddl(&self, schema: &str, name: &str) -> Option<Result<String>> {
+        match &self.driver {
+            Driver::Postgres(d) => Some(d.ddl(schema, name).await),
+            _ => None,
         }
     }
 

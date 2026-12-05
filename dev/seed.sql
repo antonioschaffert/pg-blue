@@ -51,3 +51,23 @@ FROM generate_series(1, 200000) g;
 INSERT INTO order_items SELECT g, 1 + g % 800, 1 + g % 4 FROM generate_series(1, 200000) g;
 INSERT INTO analytics.daily_revenue SELECT d::date, (random() * 1e7)::bigint FROM generate_series(now() - interval '365 days', now(), interval '1 day') d;
 ANALYZE;
+
+-- Showcase: an enum (autocompletes its values), comments (shown in
+-- completion), and a function that raises a NOTICE (shown under the results).
+CREATE TYPE fulfillment AS ENUM ('awaiting_stock', 'packed', 'out_for_delivery', 'delivered', 'returned');
+ALTER TABLE orders ADD COLUMN fulfillment fulfillment;
+UPDATE orders SET fulfillment = (enum_range(NULL::fulfillment))[1 + id % 5] WHERE status IN ('paid', 'shipped');
+COMMENT ON TABLE orders IS 'One row per checkout';
+COMMENT ON COLUMN orders.customer_id IS 'Customer who placed the order';
+COMMENT ON COLUMN orders.total_cents IS 'Order total including tax, in cents';
+COMMENT ON COLUMN orders.fulfillment IS 'Warehouse progress; NULL until paid';
+COMMENT ON COLUMN customers.country IS 'ISO 3166-1 alpha-2 code';
+CREATE FUNCTION refresh_order_stats() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE n integer;
+BEGIN
+  SELECT count(*) INTO n FROM orders WHERE placed_at > now() - interval '1 day';
+  RAISE NOTICE 'orders in the last day: %', n;
+  IF n = 0 THEN RAISE WARNING 'no orders today'; END IF;
+  RETURN n;
+END $$;
+ANALYZE orders;

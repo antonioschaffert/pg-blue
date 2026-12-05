@@ -133,7 +133,7 @@ impl Mysql {
             }
         }
         drop(result);
-        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed() })
+        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed(), notices: Vec::new(), txn: Default::default() })
     }
 
     pub async fn load_schema(&self) -> Result<Schema> {
@@ -180,6 +180,7 @@ impl Mysql {
                 data_type: row_string(r, 3),
                 has_default: row_string(r, 4) == "1",
                 not_null: row_string(r, 5) == "1",
+                comment: None,
             });
         }
 

@@ -588,7 +588,7 @@ impl Salesforce {
             };
             last = Some(set);
         }
-        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed() })
+        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed(), notices: Vec::new(), txn: Default::default() })
     }
 
     /// Runs one SOQL query, following `nextRecordsUrl` up to `MAX_ROWS`.
@@ -717,6 +717,7 @@ fn apply_describe(schema: &mut Schema, rel: &mut Relation, desc: &Value) {
             data_type: ty.clone(),
             has_default: f["defaultedOnCreate"].as_bool().unwrap_or(false) || !f["createable"].as_bool().unwrap_or(true),
             not_null: !f["nillable"].as_bool().unwrap_or(true),
+            comment: f["label"].as_str().filter(|l| *l != name).map(str::to_string),
         });
         if ty == "reference" {
             let target = f["referenceTo"].as_array().and_then(|t| t.first()).and_then(Value::as_str);

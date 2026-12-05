@@ -248,7 +248,7 @@ impl Mssql {
             Some(s) => format!("{} rows", s.rows.len()),
             None => "done".into(),
         };
-        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed() })
+        Ok(QueryOutcome { result: last, summary, elapsed: started.elapsed(), notices: Vec::new(), txn: Default::default() })
     }
 
     async fn rows(&self, sql: &str) -> Result<Vec<Row>> {
@@ -330,6 +330,7 @@ impl Mssql {
                 data_type: cell_string(r, 3),
                 has_default: cell_string(r, 4) == "1",
                 not_null: cell_string(r, 5) == "1",
+                comment: None,
             });
         }
         let mut schema = Schema::default();

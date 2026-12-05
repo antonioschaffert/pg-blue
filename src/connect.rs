@@ -39,6 +39,7 @@ pub struct ConnectView {
     kind: DbKind,
     /// Badge choice for the connection being edited (see `ConnectionConfig::env`).
     env: String,
+    read_only: bool,
     fields: Fields,
     connecting: bool,
     error: Option<SharedString>,
@@ -99,6 +100,7 @@ impl ConnectView {
         let mut this = Self {
             kind: DbKind::Postgres,
             env: String::new(),
+            read_only: false,
             saved,
             fields,
             connecting: false,
@@ -111,6 +113,7 @@ impl ConnectView {
         if let Some(first) = this.saved.first().cloned() {
             this.fill(&first, window, cx);
             this.env = first.env.clone();
+            this.read_only = first.read_only;
             this.set_kind(first.kind, window, cx);
         }
         this.fields.url.update(cx, |f, cx| f.focus(window, cx));
@@ -146,6 +149,7 @@ impl ConnectView {
             env: self.env.clone(),
             keychain: false,
             kind: self.kind,
+            read_only: self.read_only || self.kind == DbKind::Salesforce,
         }
     }
 
@@ -524,6 +528,7 @@ impl ConnectView {
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         this.fill(&c_click, window, cx);
                         this.env = c_click.env.clone();
+                        this.read_only = c_click.read_only;
                         this.set_kind(c_click.kind, window, cx);
                         if ev.click_count() >= 2 {
                             this.connect_with(c_dbl.clone(), true, cx);
@@ -635,6 +640,45 @@ impl Render for ConnectView {
             .when(self.kind == DbKind::Salesforce, |el| el.child(self.render_salesforce(cx)))
             .when(self.kind != DbKind::Salesforce, |el| el.child(self.sql_fields(cx)))
             .child(self.render_badge_picker(cx))
+            .when(self.kind != DbKind::Salesforce, |el| {
+                let on = self.read_only;
+                el.child(
+                    div()
+                        .id("read-only")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.read_only = !this.read_only;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if on { crate::style::brand() } else { theme.border })
+                                .bg(if on { crate::style::brand() } else { gpui_kit::transparent_black() })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(on, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(gpui_kit::white()))),
+                        )
+                        .child("Read-only")
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if self.kind == DbKind::Postgres {
+                                    "server refuses writes (default_transaction_read_only)"
+                                } else {
+                                    "pg-blue refuses INSERT/UPDATE/DELETE/DDL"
+                                }),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()

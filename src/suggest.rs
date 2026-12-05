@@ -81,7 +81,11 @@ fn alias_for(name: &str, taken: &[String]) -> String {
 }
 
 /// A typed placeholder literal for a column, e.g. `'text'`, `0`, `now()`.
-fn placeholder(c: &ColumnInfo) -> String {
+fn placeholder(c: &ColumnInfo, schema: &Schema) -> String {
+    // Enum columns: the type's first value (a made-up string would be rejected).
+    if let Some(first) = schema.enums.get(&c.data_type).and_then(|v| v.first()) {
+        return format!("'{}'", first.replace('\'', "''"));
+    }
     let t = c.data_type.as_str();
     let base = t.split('(').next().unwrap_or(t).trim_end_matches("[]");
     if t.ends_with("[]") {
@@ -139,7 +143,7 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let v = placeholder(c) + if i < last { "," } else { "" };
+                let v = placeholder(c, schema) + if i < last { "," } else { "" };
                 format!("  {v:<14} -- {}{}", c.name, if c.not_null { " (required)" } else { "" })
             })
             .collect::<Vec<_>>()
@@ -176,7 +180,7 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
     if !keys.is_empty() {
         let where_pk = keys
             .iter()
-            .map(|c| format!("{} = {}", id(&c.name), placeholder(c)))
+            .map(|c| format!("{} = {}", id(&c.name), placeholder(c, schema)))
             .collect::<Vec<_>>()
             .join(" AND ");
         let settable: Vec<_> = rel
@@ -187,7 +191,7 @@ fn write_boilerplate(rel: &Relation, schema: &Schema) -> Vec<Suggestion> {
         if !settable.is_empty() {
             let sets = settable
                 .iter()
-                .map(|c| format!("  {} = {}", id(&c.name), placeholder(c)))
+                .map(|c| format!("  {} = {}", id(&c.name), placeholder(c, schema)))
                 .collect::<Vec<_>>()
                 .join(",\n");
             out.push(Suggestion {

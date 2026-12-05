@@ -100,6 +100,10 @@ pub struct ConnectionConfig {
     /// "staging", "prod", "none", or a "#rrggbb" custom color.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub env: String,
+    /// Refuse writes: Postgres enforces it server-side
+    /// (default_transaction_read_only), other databases are guarded in the app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// On disk: the password is in the Keychain under this connection's name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keychain: bool,

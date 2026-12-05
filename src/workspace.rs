@@ -76,7 +76,7 @@ enum SidebarRow {
     Schema { name: String, count: usize, collapsed: bool },
     Relation { schema: String, name: String, kind: RelKind, rows: i64, expanded: bool, starred: bool },
     /// A column under an expanded relation.
-    Column { name: String, data_type: String, pk: bool, fk: Option<String>, not_null: bool },
+    Column { name: String, data_type: String, pk: bool, fk: Option<String>, not_null: bool, comment: Option<String> },
 }
 
 pub struct Workspace {
@@ -387,6 +387,9 @@ impl Workspace {
                                 pk: pk.is_some_and(|pk| pk.contains(&c.name)),
                                 fk,
                                 not_null: c.not_null,
+                                comment: c.comment.clone().or_else(|| {
+                                    schema.enums.get(&c.data_type).map(|v| format!("one of: {}", v.join(", ")))
+                                }),
                             });
                         }
                     }
@@ -588,6 +591,23 @@ impl Workspace {
         self.open_query(Some(format!("{name} · suggestions")), format!("{header}{body}\n"), window, cx);
     }
 
+    /// Opens a query tab with the relation's CREATE script (Postgres).
+    fn show_ddl(&mut self, schema: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let (s, n) = (schema.clone(), name.clone());
+        let handle = db::spawn(async move { db.ddl(&s, &n).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = match handle.await {
+                Ok(Some(Ok(ddl))) => ddl,
+                Ok(Some(Err(err))) => format!("-- Couldn't read the definition of {schema}.{name}: {err:#}\n"),
+                _ => return,
+            };
+            this.update_in(cx, |this, window, cx| this.open_query(Some(format!("{name} · DDL")), text, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
     /// Opens a tab with one write template (INSERT / UPDATE / DELETE) for a table.
     fn write_template(&mut self, schema_name: &str, name: &str, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.db.dialect.allows_writes() {
@@ -706,7 +726,8 @@ impl Workspace {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let writes = self.db.dialect.allows_writes();
+        let writes = self.db.dialect.allows_writes() && !self.db.read_only;
+        let is_pg = self.db.dialect == db::Dialect::Postgres;
         let theme = cx.theme().clone();
         let rows = self.rows.clone();
         let selected = self.selected_row;
@@ -771,7 +792,7 @@ impl Workspace {
                                         .child(count.to_string()),
                                 )
                                 .into_any_element(),
-                            SidebarRow::Column { name, data_type, pk, fk, not_null } => {
+                            SidebarRow::Column { name, data_type, pk, fk, not_null, comment } => {
                                 let badge = |text: &'static str, color: Hsla| {
                                     div()
                                         .px_1()
@@ -788,9 +809,10 @@ impl Workspace {
                                     .font_family("Menlo")
                                     .tooltip({
                                         let tip = format!(
-                                            "{name}  {data_type}{}{}\nClick to copy the name",
+                                            "{name}  {data_type}{}{}{}\nClick to copy the name",
                                             if *not_null { "  NOT NULL" } else { "" },
-                                            fk.as_ref().map(|t| format!("  → {t}")).unwrap_or_default()
+                                            fk.as_ref().map(|t| format!("  → {t}")).unwrap_or_default(),
+                                            comment.as_ref().map(|c| format!("\n{c}")).unwrap_or_default()
                                         );
                                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                                     })
@@ -857,6 +879,7 @@ impl Workspace {
                                     let workspace = workspace.clone();
                                     let writes = writes;
                                     let is_starred = *starred;
+                                    let is_pg = is_pg;
                                     let (rel_schema, name) = (rel_schema.clone(), name.clone());
                                     move |menu: PopupMenu, _window, _cx| {
                                         let (ws1, ws2, ws3) = (workspace.clone(), workspace.clone(), workspace.clone());
@@ -892,6 +915,17 @@ impl Workspace {
                                                 }),
                                         )
                                         .separator()
+                                        .when(is_pg, |m| {
+                                            let ws = workspace.clone();
+                                            let (s, n) = (rel_schema.clone(), name.clone());
+                                            m.item(
+                                                PopupMenuItem::new("Show definition (DDL)")
+                                                    .icon(IconName::BookOpen)
+                                                    .on_click(move |_, window, cx| {
+                                                        ws.update(cx, |ws, cx| ws.show_ddl(s.clone(), n.clone(), window, cx)).ok();
+                                                    }),
+                                            )
+                                        })
                                         .item({
                                             let ws = workspace.clone();
                                             let (s, n) = (rel_schema.clone(), name.clone());
@@ -977,6 +1011,18 @@ impl Workspace {
                                     }),
                             ),
                     )
+                    .when(self.db.dialect == db::Dialect::Postgres, |el| {
+                        el.child(
+                            Button::new("pg-health")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ChartPie)
+                                .tooltip("Activity & health: running queries, locks, bloat, indexes")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_query(Some("Activity & health".into()), crate::pg_health::script(), window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("reload-schema")
                             .xsmall()

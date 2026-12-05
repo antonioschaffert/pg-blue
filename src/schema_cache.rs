@@ -84,7 +84,7 @@ mod tests {
                 schema: "sobjects".into(),
                 name: "Account".into(),
                 kind: RelKind::Table,
-                columns: vec![ColumnInfo { name: "Id".into(), data_type: "id".into(), has_default: true, not_null: true }],
+                columns: vec![ColumnInfo { name: "Id".into(), data_type: "id".into(), has_default: true, not_null: true, comment: None }],
                 estimated_rows: 42,
             }],
         );

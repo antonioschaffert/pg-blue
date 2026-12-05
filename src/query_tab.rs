@@ -20,7 +20,7 @@ use crate::{
     results::ResultsDelegate,
 };
 
-gpui_kit::actions!(query_tab, [FormatSql, ExportCsv]);
+gpui_kit::actions!(query_tab, [FormatSql, ExportCsv, Explain, ExplainAnalyze]);
 
 const CONTEXT: &str = "QueryTab";
 
@@ -28,6 +28,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(key!("shift-f"), FormatSql, Some(CONTEXT)),
         KeyBinding::new(key!("shift-e"), ExportCsv, Some(CONTEXT)),
+        KeyBinding::new(key!("e"), Explain, Some(CONTEXT)),
+        KeyBinding::new(key!("alt-e"), ExplainAnalyze, Some(CONTEXT)),
     ]);
 }
 
@@ -52,6 +54,12 @@ pub struct QueryTab {
     last_sql: Option<String>,
     /// Recent statements for this connection (newest first), shared with the history menu.
     history: Vec<crate::history::Entry>,
+    /// Server notices from the last run (RAISE NOTICE, warnings).
+    notices: Vec<String>,
+    /// Postgres transaction state after the last run.
+    txn: db::TxnState,
+    /// The last EXPLAIN, shown instead of the grid until another query runs.
+    plan: Option<crate::explain::Plan>,
     _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
 }
@@ -116,6 +124,9 @@ impl QueryTab {
             error: None,
             last_sql: None,
             history: Vec::new(),
+            notices: Vec::new(),
+            txn: db::TxnState::Idle,
+            plan: None,
             _subscriptions: subscriptions,
             _task: None,
         };
@@ -320,6 +331,179 @@ impl QueryTab {
         self.execute(sql, cx);
     }
 
+    /// The selection, or the statement under the cursor.
+    fn current_sql(&self, cx: &App) -> String {
+        let e = self.editor.read(cx);
+        let selection = e.selected_text().to_string();
+        if !selection.trim().is_empty() {
+            selection
+        } else {
+            statement_at(&e.value().to_string(), e.cursor()).to_string()
+        }
+    }
+
+    /// EXPLAIN the current statement and show the plan. With `analyze` the
+    /// statement really runs: writes are wrapped in BEGIN ... ROLLBACK.
+    fn explain(&mut self, analyze: bool, cx: &mut Context<Self>) {
+        if self.running || self.db.dialect != db::Dialect::Postgres {
+            if self.db.dialect != db::Dialect::Postgres {
+                self.status = "Visual EXPLAIN is available on PostgreSQL connections".into();
+                cx.notify();
+            }
+            return;
+        }
+        let sql = self.current_sql(cx);
+        if sql.trim().is_empty() {
+            return;
+        }
+        let write = crate::history::is_write(&sql);
+        let explain = crate::explain::explain_sql(&sql, analyze);
+        // ANALYZE executes the statement; never let a write stick.
+        let batch = if analyze && write { format!("BEGIN; {explain}; ROLLBACK;") } else { explain };
+        self.running = true;
+        self.error = None;
+        self.status = if analyze { "Running EXPLAIN ANALYZE…".into() } else { "Planning…".into() };
+        cx.notify();
+        let db = self.db.clone();
+        let handle = db::spawn(async move { db.run(&batch).await });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            this.update(cx, |this, cx| {
+                this.running = false;
+                match result {
+                    Ok(Ok(outcome)) => {
+                        this.txn = outcome.txn;
+                        let json = outcome
+                            .result
+                            .as_ref()
+                            .map(|r| r.rows.iter().filter_map(|row| row.first().cloned().flatten()).collect::<Vec<_>>().join("\n"))
+                            .unwrap_or_default();
+                        match crate::explain::parse(&json) {
+                            Some(plan) => {
+                                this.status = match (plan.execution_ms, plan.planning_ms) {
+                                    (Some(e), Some(p)) => format!(
+                                        "Plan · executed in {e:.1} ms (planning {p:.1} ms){}",
+                                        if write { " · rolled back" } else { "" }
+                                    ),
+                                    _ => format!("Plan · estimated cost {:.0} · Opt+Cmd+E runs EXPLAIN ANALYZE", plan.total_cost),
+                                }
+                                .into();
+                                this.plan = Some(plan);
+                            }
+                            None => this.status = "Couldn't read the plan".into(),
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.error = Some(crate::table_tab::format_error_in(&err, &sql).into());
+                        this.status = "EXPLAIN failed".into();
+                    }
+                    Err(err) => this.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Ends an open transaction (Postgres).
+    fn end_txn(&mut self, commit: bool, cx: &mut Context<Self>) {
+        self.execute(if commit { "COMMIT".into() } else { "ROLLBACK".into() }, cx);
+    }
+
+    fn render_plan(&self, plan: &crate::explain::Plan, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let bar_color = crate::style::brand();
+        div()
+            .id("plan")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if plan.analyzed { "EXPLAIN ANALYZE: bars show each step's share of the execution time" } else { "EXPLAIN: bars show each step's share of the estimated cost" })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("close-plan")
+                            .xsmall()
+                            .ghost()
+                            .label("Back to results")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plan = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(plan.nodes.iter().enumerate().map(|(i, n)| {
+                let hot = n.share >= 0.3;
+                div()
+                    .id(("plan-node", i))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .pl(px(8. + n.depth as f32 * 18.))
+                    .pr_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_l_2()
+                    .border_color(if hot { theme.danger } else { bar_color.opacity(0.5) })
+                    .bg(if hot { theme.danger.opacity(0.06) } else { gpui_kit::transparent_black() })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child(n.label.clone()))
+                            .child(div().flex_1())
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(match n.rows_actual {
+                                Some(a) => format!("{} rows (est. {})", crate::explain::fmt_rows(a), crate::explain::fmt_rows(n.rows_estimated)),
+                                None => format!("est. {} rows", crate::explain::fmt_rows(n.rows_estimated)),
+                            }))
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(theme.muted.opacity(0.4))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(px(120. * n.share.max(0.01) as f32))
+                                            .bg(if hot { theme.danger } else { bar_color }),
+                                    ),
+                            )
+                            .child(div().w(px(70.)).text_xs().text_right().child(if plan.analyzed {
+                                format!("{:.1} ms", n.self_value)
+                            } else {
+                                format!("{:.0}%", n.share * 100.)
+                            })),
+                    )
+                    .children(n.details.iter().map(|d| {
+                        div().text_xs().font_family("Menlo").text_color(theme.muted_foreground).child(d.clone())
+                    }))
+                    .children(n.warnings.iter().map(|w| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .child(w.clone())
+                    }))
+            }))
+            .into_any_element()
+    }
+
     /// Formats the selection, or the whole editor, with `format_sql`.
     fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, selection) = {
@@ -391,13 +575,16 @@ impl QueryTab {
                 let label = this.db.label.clone();
                 let sql = this.last_sql.clone().unwrap_or_default();
                 match result {
-                    Ok(Ok(outcome)) => {
+                    Ok(Ok(mut outcome)) => {
                         this.history = crate::history::record(
                             &label,
                             &sql,
                             true,
                             &format!("{} · {} ms", outcome.summary, outcome.elapsed.as_millis()),
                         );
+                        this.notices = std::mem::take(&mut outcome.notices);
+                        this.txn = outcome.txn;
+                        this.plan = None;
                         let ms = outcome.elapsed.as_millis();
                         let has_result = outcome.result.is_some();
                         this.table.update(cx, |t, cx| {
@@ -416,6 +603,9 @@ impl QueryTab {
                     Ok(Err(err)) => {
                         let msg = crate::table_tab::format_error_in(&err, &sql);
                         this.history = crate::history::record(&label, &sql, false, &msg);
+                        if this.txn == db::TxnState::Open {
+                            this.txn = db::TxnState::Failed;
+                        }
                         this.error = Some(msg.into());
                         this.status = "Query failed".into();
                     }
@@ -598,6 +788,28 @@ impl Render for QueryTab {
                         }))
                     })
             })
+            .when(self.db.dialect == db::Dialect::Postgres, |el| {
+                let this = cx.entity().downgrade();
+                el.child(
+                    Button::new("explain")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChartPie)
+                        .label("Explain")
+                        .tooltip("Show the query plan (Cmd+E) · Opt+Cmd+E runs EXPLAIN ANALYZE")
+                        .dropdown_menu(move |menu, _, _| {
+                            let (a, b) = (this.clone(), this.clone());
+                            menu.item(PopupMenuItem::new("Explain (plan only)  ⌘E").on_click(move |_, _, cx| {
+                                a.update(cx, |q, cx| q.explain(false, cx)).ok();
+                            }))
+                            .item(PopupMenuItem::new("Explain Analyze (runs it; writes roll back)  ⌥⌘E").on_click(
+                                move |_, _, cx| {
+                                    b.update(cx, |q, cx| q.explain(true, cx)).ok();
+                                },
+                            ))
+                        }),
+                )
+            })
             .child(
                 Button::new("format")
                     .small()
@@ -632,10 +844,66 @@ impl Render for QueryTab {
                     .child("Ctrl+Space suggestions · Tab accepts · right-click a row to copy"),
             );
 
+        let plan_view = self.plan.as_ref().map(|p| self.render_plan(p, cx));
+        let theme = cx.theme();
         let results = div()
             .size_full()
             .flex()
             .flex_col()
+            .when(self.txn != db::TxnState::Idle, |el| {
+                let failed = self.txn == db::TxnState::Failed;
+                let color = if failed { theme.danger } else { theme.warning };
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .bg(color.opacity(0.12))
+                        .border_b_1()
+                        .border_color(color.opacity(0.4))
+                        .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(color))
+                        .child(if failed {
+                            "Transaction failed: nothing else will run until you roll back"
+                        } else {
+                            "Transaction open: changes aren't visible to others until you commit"
+                        })
+                        .child(div().flex_1())
+                        .when(!failed, |el| {
+                            el.child(
+                                Button::new("commit")
+                                    .xsmall()
+                                    .label("Commit")
+                                    .on_click(cx.listener(|this, _, _, cx| this.end_txn(true, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("rollback")
+                                .xsmall()
+                                .ghost()
+                                .label("Roll back")
+                                .on_click(cx.listener(|this, _, _, cx| this.end_txn(false, cx))),
+                        ),
+                )
+            })
+            .when(!self.notices.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("notices")
+                        .max_h(px(90.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .bg(crate::style::brand().opacity(0.07))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .children(self.notices.iter().map(|n| div().child(n.clone()))),
+                )
+            })
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
@@ -653,7 +921,8 @@ impl Render for QueryTab {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(DataTable::new(&self.table).stripe(true).small())
+                    .when_some(plan_view, |el, plan| el.child(plan))
+                    .when(self.plan.is_none(), |el| el.child(DataTable::new(&self.table).stripe(true).small()))
                     .when(self.running, |el| {
                         el.child(
                             div()
@@ -685,6 +954,8 @@ impl Render for QueryTab {
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
             .on_action(cx.listener(|this, _: &ExportCsv, _, cx| this.export(false, cx)))
+            .on_action(cx.listener(|this, _: &Explain, _, cx| this.explain(false, cx)))
+            .on_action(cx.listener(|this, _: &ExplainAnalyze, _, cx| this.explain(true, cx)))
             .child(toolbar)
             .child(
                 div().flex_1().min_h_0().child(
