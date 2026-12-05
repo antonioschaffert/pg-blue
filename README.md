@@ -131,6 +131,27 @@ Table tabs on tables with a primary key are editable (not on read-only or Salesf
   - **Discard** drops the pending changes.
 - Every UPDATE and DELETE targets one row by its primary key.
 
+### Filtering and counting
+
+- Right-click a cell and choose **Filter: column = this value** (or `<>`). The condition is added to the WHERE filter; NULL cells use `IS NULL`.
+- **Count rows** in the footer runs an exact `count(*)` for the current filter. Without it you see the planner's estimate.
+- Press **⌘S** to save staged grid edits. **Esc** cancels the cell being edited.
+
+## Managing tables
+
+Right-click a table and open **Manage** to get editable SQL in a new tab. Nothing runs until you press Run.
+
+- Change columns: add, rename, change the type, set NOT NULL or a default, add comments.
+- Add an index (`CONCURRENTLY` on Postgres), a foreign key (`NOT VALID` first, so there's no long lock) or a check constraint.
+- Rename the table, grant read access, or copy its structure.
+- Truncate or drop the table. On Postgres these are wrapped in `BEGIN …`, so you can roll back.
+
+The DBA tab's **Templates** menu has the server-level ones:
+- create a login user, a read-only role or a read-write role (with default privileges);
+- change a password or a role's timeouts, and show a role's privileges;
+- create a database or schema, install an extension, and `ALTER SYSTEM` with a config reload;
+- drop a role or a database.
+
 ## Destructive statement guard
 
 Before running a statement, pg-blue checks it on every connection. It asks first, with the reason, when it finds any of these:
@@ -141,7 +162,7 @@ Before running a statement, pg-blue checks it on every connection. It asks first
 - `VACUUM FULL`, `REINDEX` and `CLUSTER`, which lock tables
 - `REVOKE`
 
-Text inside string literals and comments doesn't count. On production connections, writes also get the production prompt.
+Text inside string literals and comments doesn't count. While you type, a red **Destructive** badge in the toolbar marks the statement under the cursor. On production connections, writes also get the production prompt.
 
 ## DBA tab (PostgreSQL)
 

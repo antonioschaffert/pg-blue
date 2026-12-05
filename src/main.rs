@@ -23,6 +23,7 @@ mod format_sql;
 mod grid_edit;
 mod history;
 mod json_shape;
+mod manage;
 mod pg_health;
 mod query_tab;
 mod results;
@@ -424,6 +425,7 @@ fn main() {
             gpui_kit::init(cx);
             workspace::init(cx);
             query_tab::init(cx);
+            table_tab::init(cx);
 
             cx.bind_keys([
                 KeyBinding::new(key!("q"), Quit, None),

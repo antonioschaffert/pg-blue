@@ -555,6 +555,9 @@ impl Workspace {
         } else {
             let db = self.db.clone();
             let tab = cx.new(|cx| crate::dba_tab::DbaTab::new(db, window, cx));
+            self._query_subs.push(cx.subscribe_in(&tab, window, |this, _, ev: &crate::dba_tab::OpenSql, window, cx| {
+                this.open_query(Some(ev.title.clone()), ev.sql.clone(), window, cx);
+            }));
             self.tabs.push(Tab::Dba(tab));
             self.active = self.tabs.len() - 1;
         }
@@ -745,6 +748,7 @@ impl Workspace {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let writes = self.db.dialect.allows_writes() && !self.db.read_only;
         let is_pg = self.db.dialect == db::Dialect::Postgres;
+        let shared_schema = self.schema.clone();
         let theme = cx.theme().clone();
         let rows = self.rows.clone();
         let selected = self.selected_row;
@@ -898,7 +902,20 @@ impl Workspace {
                                     let is_starred = *starred;
                                     let is_pg = is_pg;
                                     let (rel_schema, name) = (rel_schema.clone(), name.clone());
-                                    move |menu: PopupMenu, _window, _cx| {
+                                    let shared_schema = shared_schema.clone();
+                                    move |menu: PopupMenu, window, cx| {
+                                        let manage = if writes {
+                                            let sch = shared_schema.borrow();
+                                            sch.find(Some(&rel_schema), &name)
+                                                .map(|r| crate::manage::templates(r, &sch))
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .map(|t| (t.label, t.sql, t.danger))
+                                                .collect::<Vec<_>>()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let manage = Rc::new(manage);
                                         let (ws1, ws2, ws3) = (workspace.clone(), workspace.clone(), workspace.clone());
                                         let (s1, n1) = (rel_schema.clone(), name.clone());
                                         let (s2, n2) = (rel_schema.clone(), name.clone());
@@ -922,6 +939,28 @@ impl Workspace {
                                             m.item(write("New INSERT", "Insert"))
                                                 .item(write("New UPDATE", "Update"))
                                                 .item(write("New DELETE", "Delete"))
+                                        })
+                                        .when(!manage.is_empty(), |m| {
+                                            let manage = manage.clone();
+                                            let ws = workspace.clone();
+                                            let n = name.clone();
+                                            m.submenu("Manage (ALTER, index, drop…)", window, cx, move |mut sub, _, _| {
+                                                for (i, (label, sql, danger)) in manage.iter().enumerate() {
+                                                    if *danger && i > 0 && !manage[i - 1].2 {
+                                                        sub = sub.separator();
+                                                    }
+                                                    let ws = ws.clone();
+                                                    let (sql, title) = (sql.clone(), format!("{} {}", label.trim_end_matches('…'), n));
+                                                    sub = sub.item(
+                                                        PopupMenuItem::new(*label)
+                                                            .when(*danger, |i| i.icon(IconName::TriangleAlert))
+                                                            .on_click(move |_, window, cx| {
+                                                                ws.update(cx, |ws, cx| ws.open_query(Some(title.clone()), format!("{sql}\n"), window, cx)).ok();
+                                                            }),
+                                                    );
+                                                }
+                                                sub
+                                            })
                                         })
                                         .separator()
                                         .item(

@@ -24,6 +24,9 @@ pub enum RowAction {
     DeleteRow,
     Revert,
     AddRow,
+    /// Filter the table to rows where the selected column equals this cell.
+    FilterEquals,
+    FilterNotEquals,
 }
 pub type RowActionHandler = Rc<dyn Fn(RowAction, usize, Option<usize>, &mut App)>;
 
@@ -42,6 +45,8 @@ pub struct ResultsDelegate {
     /// Staged edits shown in the grid (editable table tabs only).
     pub edits: crate::grid_edit::Edits,
     pub on_row_action: Option<RowActionHandler>,
+    /// Table tabs: filter actions in the row menu.
+    pub on_filter: Option<RowActionHandler>,
 }
 
 const MAX_CELL_CHARS: usize = 300;
@@ -61,6 +66,7 @@ impl ResultsDelegate {
             dialect: crate::db::Dialect::Postgres,
             edits: Default::default(),
             on_row_action: None,
+            on_filter: None,
         }
     }
 
@@ -278,6 +284,16 @@ impl TableDelegate for ResultsDelegate {
         };
         let mut menu = menu;
         let selected_col = selected_col.or_else(|| cx.entity().read(cx).selected_cell().map(|(_, c)| c));
+        if let (Some(handler), Some(_)) = (self.on_filter.clone(), selected_col) {
+            let item = |label: &'static str, act: RowAction| {
+                let h = handler.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| h(act, row_ix, selected_col, cx))
+            };
+            menu = menu
+                .item(item("Filter: column = this value", RowAction::FilterEquals))
+                .item(item("Filter: column <> this value", RowAction::FilterNotEquals))
+                .separator();
+        }
         if let Some(handler) = self.on_row_action.clone() {
             let item = |label: &'static str, act: RowAction| {
                 let h = handler.clone();

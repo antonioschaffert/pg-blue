@@ -19,6 +19,15 @@ use crate::{
 
 const PAGE: usize = 500;
 
+gpui_kit::actions!(table_tab, [SaveEdits, CancelEdit]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" }, SaveEdits, Some("TableTab")),
+        KeyBinding::new("escape", CancelEdit, Some("TableTab")),
+    ]);
+}
+
 pub struct TableTab {
     db: SharedDb,
     pub schema: String,
@@ -38,6 +47,11 @@ pub struct TableTab {
     order: Option<(String, ColumnSort)>,
     loading: bool,
     pending_focus: bool,
+    /// A condition to AND into the filter (needs a window to set the input).
+    pending_filter: Option<String>,
+    /// Exact `count(*)` for the current filter, once asked for.
+    exact_count: Option<i64>,
+    counting: bool,
     status: SharedString,
     error: Option<SharedString>,
     generation: u64,
@@ -82,6 +96,12 @@ impl TableTab {
                 .ok();
             }));
             delegate.dialect = db.dialect;
+            {
+                let w = weak.clone();
+                delegate.on_filter = Some(Rc::new(move |act, row, col, cx: &mut App| {
+                    w.update(cx, |this, cx| this.filter_by(act, row, col, cx)).ok();
+                }));
+            }
             if editable {
                 let w = weak.clone();
                 delegate.on_row_action = Some(Rc::new(move |act, row, col, cx: &mut App| {
@@ -140,6 +160,9 @@ impl TableTab {
             order: None,
             loading: false,
             pending_focus: false,
+            pending_filter: None,
+            exact_count: None,
+            counting: false,
             status: SharedString::default(),
             error: None,
             generation: 0,
@@ -240,7 +263,27 @@ impl TableTab {
                 cx.notify();
             }),
             RowAction::AddRow => self.add_row(cx),
+            RowAction::FilterEquals | RowAction::FilterNotEquals => {}
         }
+        cx.notify();
+    }
+
+    /// Adds `col = value` (or `<>`, `IS NULL`) to the WHERE filter and reloads.
+    fn filter_by(&mut self, act: crate::results::RowAction, row: usize, col: Option<usize>, cx: &mut Context<Self>) {
+        let Some(col) = col else { return };
+        let (name, value) = {
+            let d = self.table.read(cx).delegate();
+            let Some(name) = d.set.columns.get(col).cloned() else { return };
+            (name, d.set.rows.get(row).and_then(|r| r.get(col)).cloned().flatten())
+        };
+        let eq = act == crate::results::RowAction::FilterEquals;
+        let ident = self.db.dialect.ident(&name);
+        let info = self.info.iter().find(|c| c.name == name);
+        let cond = match &value {
+            None => format!("{ident} IS {}NULL", if eq { "" } else { "NOT " }),
+            v => format!("{ident} {} {}", if eq { "=" } else { "<>" }, crate::grid_edit::literal(v, info, self.db.dialect)),
+        };
+        self.pending_filter = Some(cond);
         cx.notify();
     }
 
@@ -372,6 +415,54 @@ impl TableTab {
         .detach();
     }
 
+    fn where_clause(&self, cx: &App) -> String {
+        let filter = self.filter.read(cx).value();
+        let filter = filter.trim();
+        if filter.is_empty() { String::new() } else { format!(" WHERE {filter}") }
+    }
+
+    fn count_rows(&mut self, cx: &mut Context<Self>) {
+        if self.counting {
+            return;
+        }
+        let d = self.db.dialect;
+        let from = if d == db::Dialect::Soql {
+            self.name.clone()
+        } else {
+            format!("{}.{}", d.quote(&self.schema), d.quote(&self.name))
+        };
+        let sql = if d == db::Dialect::Soql {
+            format!("SELECT COUNT() FROM {from}{}", self.where_clause(cx))
+        } else {
+            format!("SELECT count(*) FROM {from}{}", self.where_clause(cx))
+        };
+        self.counting = true;
+        cx.notify();
+        let db = self.db.clone();
+        let handle = db::spawn(async move { db.run(&sql).await });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            this.update(cx, |this, cx| {
+                this.counting = false;
+                match result {
+                    Ok(Ok(out)) => {
+                        let n = out
+                            .result
+                            .and_then(|r| r.rows.first().and_then(|r| r.first().cloned().flatten()))
+                            .or_else(|| out.summary.split_whitespace().next().map(str::to_string))
+                            .and_then(|v| v.parse().ok());
+                        this.exact_count = n;
+                    }
+                    Ok(Err(err)) => this.error = Some(format_error(&err).into()),
+                    Err(err) => this.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn sql(&self, offset: usize, cx: &App) -> String {
         let d = self.db.dialect;
         let mut sql = if d == db::Dialect::Soql {
@@ -407,6 +498,7 @@ impl TableTab {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
+        self.exact_count = None;
         self.table.update(cx, |t, _| t.delegate_mut().edits = Default::default());
         self.fetch(0, cx);
     }
@@ -548,6 +640,12 @@ impl Render for TableTab {
                 self.start_edit(r, c, window, cx);
             }
         }
+        if let Some(cond) = self.pending_filter.take() {
+            let current = self.filter.read(cx).value().trim().to_string();
+            let next = if current.is_empty() { cond } else { format!("({current}) AND {cond}") };
+            self.filter.update(cx, |f, cx| f.set_value(next, window, cx));
+            self.reload(cx);
+        }
         let pending = self.pending(cx);
         let editable = self.editable();
         let edit_bar = self.editing.map(|(r, c)| {
@@ -556,15 +654,22 @@ impl Render for TableTab {
             (r, col, ty)
         });
         let theme = cx.theme();
-        let estimate = if self.estimated_rows > 0 {
-            format!("~{} rows", group_thousands(self.estimated_rows))
-        } else {
-            String::new()
+        let filtered = !self.filter.read(cx).value().trim().is_empty();
+        let estimate = match self.exact_count {
+            Some(n) => format!("{} rows{}", group_thousands(n), if filtered { " match" } else { "" }),
+            None if self.estimated_rows > 0 && !filtered => format!("~{} rows", group_thousands(self.estimated_rows)),
+            None => String::new(),
         };
         div()
             .size_full()
             .flex()
             .flex_col()
+            .key_context("TableTab")
+            .on_action(cx.listener(|this, _: &SaveEdits, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &CancelEdit, _, cx| {
+                this.editing = None;
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex()
@@ -668,7 +773,7 @@ impl Render for TableTab {
                         .bg(gpui_kit::hsla(38. / 360., 0.92, 0.5, 0.12))
                         .child(Icon::new(IconName::TriangleAlert).small())
                         .child(div().text_sm().child(format!(
-                            "{pending} unsaved change{} (amber = edited, green = new, struck out = deleted)",
+                            "{pending} unsaved change{} (amber = edited, green = new, struck out = deleted) · ⌘S saves",
                             if pending == 1 { "" } else { "s" }
                         )))
                         .child(div().flex_1())
@@ -741,7 +846,22 @@ impl Render for TableTab {
                     } else {
                         self.status.clone()
                     })
-                    .child(format!(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.exact_count.is_none(), |el| {
+                                el.child(
+                                    Button::new("count-rows")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if self.counting { "Counting…" } else { "Count rows" })
+                                        .tooltip("Exact count(*) for the current filter")
+                                        .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx))),
+                                )
+                            })
+                            .child(format!(
                         "{estimate}  ·  {}",
                         if editable {
                             "double-click a cell to edit · right-click a row for more"
@@ -750,7 +870,7 @@ impl Render for TableTab {
                         } else {
                             "no primary key, so not editable · double-click a cell to copy"
                         }
-                    )),
+                    ))),
             )
     }
 }

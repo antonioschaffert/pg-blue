@@ -5,6 +5,7 @@
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
     table::{DataTable, TableState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -329,6 +330,14 @@ fn actions(section: Section) -> &'static [Action] {
     }
 }
 
+/// Asks the workspace to open SQL in a new query tab.
+pub struct OpenSql {
+    pub title: String,
+    pub sql: String,
+}
+
+impl EventEmitter<OpenSql> for DbaTab {}
+
 pub struct DbaTab {
     db: SharedDb,
     section: Section,
@@ -536,6 +545,34 @@ impl Render for DbaTab {
                     .child(div().text_base().font_semibold().child(section.title()))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(section.hint()))
                     .child(div().flex_1())
+                    .child({
+                        let this = cx.entity().downgrade();
+                        Button::new("dba-templates")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .label("Templates")
+                            .tooltip("Users, roles, grants, databases, extensions, settings: opens as editable SQL")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let ts = crate::manage::server_templates();
+                                for (i, t) in ts.into_iter().enumerate() {
+                                    if t.danger && i > 0 {
+                                        menu = menu.separator();
+                                    }
+                                    let this = this.clone();
+                                    let (title, sql) = (t.label.trim_end_matches('…').to_string(), t.sql);
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t.label)
+                                            .when(t.danger, |i| i.icon(IconName::TriangleAlert))
+                                            .on_click(move |_, _, cx| {
+                                                let (title, sql) = (title.clone(), format!("{sql}\n"));
+                                                this.update(cx, |_, cx| cx.emit(OpenSql { title, sql })).ok();
+                                            }),
+                                    );
+                                }
+                                menu
+                            })
+                    })
                     .child(
                         Button::new("dba-reload")
                             .small()

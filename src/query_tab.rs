@@ -725,6 +725,7 @@ pub fn statement_at(sql: &str, cursor: usize) -> &str {
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tables_pane = self.render_tables_pane(cx);
+        let danger = if self.db.dialect.allows_writes() { crate::history::destructive(&self.current_sql(cx)) } else { None };
         let theme = cx.theme();
         let dark = theme.is_dark();
         let toolbar = div()
@@ -764,6 +765,26 @@ impl Render for QueryTab {
                     )
                     .child(if self.running { "Running" } else { "Run" }),
             )
+            .when_some(danger, |el, why| {
+                let first = why.lines().next().unwrap_or("").to_string();
+                el.child(
+                    div()
+                        .id("danger-badge")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().danger)
+                        .bg(cx.theme().danger.opacity(0.12))
+                        .child(Icon::new(IconName::TriangleAlert).xsmall())
+                        .child("Destructive")
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(first.clone()).build(window, cx)),
+                )
+            })
             .when(self.running, |el| {
                 el.child(
                     Button::new("cancel")
